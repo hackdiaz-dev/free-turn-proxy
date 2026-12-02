@@ -105,9 +105,14 @@ func (s *captchaSession) solveSliderCaptcha(
 		if strings.EqualFold(check.Status, "error_limit") {
 			return "", errCaptchaRateLimit
 		}
-		// Виджет показал ошибку - человеку нужно время, чтобы это осознать.
-		if dwellErr := s.dwell(700, 1600); dwellErr != nil {
-			return "", dwellErr
+		if strings.EqualFold(check.Status, "bot") {
+			return "", fmt.Errorf("%w: slider captcha rejected: status=%s", errCaptchaBot, check.Status)
+		}
+		if i+1 < len(attempts) {
+			// Виджет показал ошибку - человеку нужно время, чтобы это осознать.
+			if dwellErr := s.dwell(700, 1600); dwellErr != nil {
+				return "", dwellErr
+			}
 		}
 	}
 	return "", errors.New("slider guesses exhausted")

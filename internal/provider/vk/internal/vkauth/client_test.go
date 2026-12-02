@@ -120,8 +120,8 @@ func TestHandleAuthErrorInvalidatesAtThreshold(t *testing.T) {
 	}
 
 	cache := c.store.Get(0)
-	if cache.errorCount.Load() != 0 {
-		t.Errorf("error count not reset after invalidate: %d", cache.errorCount.Load())
+	if cache.errorCount != 0 {
+		t.Errorf("error count not reset after invalidate: %d", cache.errorCount)
 	}
 	if cache.creds.Username != "" {
 		t.Errorf("creds not cleared after invalidate: %q", cache.creds.Username)

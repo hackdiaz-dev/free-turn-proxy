@@ -200,7 +200,7 @@ func (s *Session) Run(ctx context.Context) (err error) {
 	appDialer := dnsdial.AppDialer(s.cfg.DNS.Mode)
 	dnsdial.InstallGlobalResolver(s.cfg.DNS.Mode)
 
-	peer, err := net.ResolveUDPAddr("udp", s.cfg.Proxy.Peer)
+	peer, err := resolvePeerUDP(ctx, appDialer.Resolver, s.cfg.Proxy.Peer)
 	if err != nil {
 		return fmt.Errorf("resolve peer addr: %w", err)
 	}
@@ -348,8 +348,37 @@ func (s *Session) wakeNeedsRecycle(ctx context.Context) bool {
 		log.Warnf("wake: канал жив (+%d B за %s) - рецикл не нужен", after-before, s.opts.WakeProbeWindow)
 		return false
 	}
+	if s.connected.Load() == 0 || s.captchaActive() {
+		log.Warnf("wake: сессия уже переподключается или ждёт капчу - рецикл пропущен")
+		return false
+	}
 	log.Warnf("wake: тишина %s - рецикл TURN-аллокаций", s.opts.WakeProbeWindow)
 	return true
+}
+
+func resolvePeerUDP(ctx context.Context, r *net.Resolver, raw string) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	port, err := r.LookupPort(ctx, "udp", portStr)
+	if err != nil {
+		return nil, err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return &net.UDPAddr{IP: ip, Port: port}, nil
+	}
+	ips, err := r.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses for %q", host)
+	}
+	return &net.UDPAddr{IP: ips[0].IP, Port: port, Zone: ips[0].Zone}, nil
 }
 
 // Snapshot возвращает текущий снимок состояния сессии.

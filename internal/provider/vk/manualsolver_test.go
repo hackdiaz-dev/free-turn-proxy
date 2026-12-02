@@ -12,12 +12,15 @@ import (
 )
 
 func TestProxyPowCaptureDoesNotWaitBehindManualCaptcha(t *testing.T) {
-	proxyManualMu.Lock()
-	defer proxyManualMu.Unlock()
+	unlock, err := lockCaptchaPage(context.Background())
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	defer unlock()
 
 	capture := ProxyPowCapture(nil, nil)
 	started := time.Now()
-	_, err := capture(context.Background(), "http://localhost:8765/not_robot_captcha", net.Dialer{}, browserprofile.Profile{})
+	_, err = capture(context.Background(), "http://localhost:8765/not_robot_captcha", net.Dialer{}, browserprofile.Profile{})
 	if err == nil {
 		t.Fatal("expected busy capture to return an error")
 	}
@@ -27,11 +30,14 @@ func TestProxyPowCaptureDoesNotWaitBehindManualCaptcha(t *testing.T) {
 }
 
 func TestDefaultPowCaptureDoesNotWaitBehindManualCaptcha(t *testing.T) {
-	proxyManualMu.Lock()
-	defer proxyManualMu.Unlock()
+	unlock, err := lockCaptchaPage(context.Background())
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	defer unlock()
 
 	started := time.Now()
-	_, err := DefaultPowCapture(context.Background(), "http://localhost:8765/not_robot_captcha", net.Dialer{}, browserprofile.Profile{})
+	_, err = DefaultPowCapture(context.Background(), "http://localhost:8765/not_robot_captcha", net.Dialer{}, browserprofile.Profile{})
 	if err == nil {
 		t.Fatal("expected busy capture to return an error")
 	}
@@ -90,22 +96,24 @@ func TestLockCaptchaPageSkipsCancelledWaiter(t *testing.T) {
 		done <- err
 	}()
 
+	// Отмена ctx немедленно разблокирует ожидающего, даже пока первый держит страницу.
 	cancel()
-	unlockFirst()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled waiter: got %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("cancelled waiter did not return")
+		t.Fatal("cancelled waiter did not return while first still held lock")
 	}
+	unlockFirst()
 
 	// Отказавшийся не держит страницу.
-	if !proxyManualMu.TryLock() {
+	unlockCheck, ok := tryLockCaptchaPage()
+	if !ok {
 		t.Fatal("cancelled waiter left the captcha page locked")
 	}
-	proxyManualMu.Unlock()
+	unlockCheck()
 }
 
 func TestDefaultManualSolverDoesNotOpenPageAfterCancel(t *testing.T) {

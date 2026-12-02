@@ -66,7 +66,7 @@ func buildProvider(
 			return vk.New(vk.Config{
 				Link:            link,
 				Dialer:          dialer,
-				ManualOnly:      cfg.VK.ManualCaptcha || !cfg.VK.AutoCaptcha,
+				ManualOnly:      cfg.VK.ManualOnly(),
 				AdvancedCaptcha: cfg.VK.AdvancedCaptcha,
 				PowCapture:      powCapture,
 				Platform:        string(cfg.VK.Platform),

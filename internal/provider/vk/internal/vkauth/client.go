@@ -170,27 +170,18 @@ func orderAddrs(addrs []string, streamID int) []string {
 func (c *Client) HandleAuthError(streamID int) bool {
 	cache := c.store.Get(streamID)
 	cacheID := c.store.CacheID(streamID)
-	now := time.Now().Unix()
 
-	if now-cache.lastErrorTime.Load() > int64(ErrorWindow.Seconds()) {
-		cache.errorCount.Store(0)
-	}
-	count := cache.errorCount.Add(1)
-	cache.lastErrorTime.Store(now)
-
+	count, invalidated := cache.recordAuthError(time.Now().Unix())
 	c.log.Warnf("[STREAM %d] [VK Auth] Auth error (cache=%d, count=%d/%d)", streamID, cacheID, count, MaxCacheErrors)
-
-	if count >= MaxCacheErrors {
+	if invalidated {
 		c.log.Warnf("[VK Auth] Multiple auth errors (%d), invalidating cache %d for stream %d", count, cacheID, streamID)
-		cache.Invalidate()
 		c.log.Warnf("[STREAM %d] [VK Auth] Credentials cache invalidated", streamID)
-		return true
 	}
-	return false
+	return invalidated
 }
 
 func (c *Client) ResetErrors(streamID int) {
-	c.store.Get(streamID).errorCount.Store(0)
+	c.store.Get(streamID).resetErrors()
 }
 
 func (c *Client) DropCredentials(streamID int) {
@@ -209,19 +200,20 @@ func (c *Client) LockoutUntilUnix() int64 {
 // требует no-arg сигнатуру (без streamID).
 func (c *Client) BackoffUntilUnix() int64 { return c.LockoutUntilUnix() }
 
-func (*Client) Name() string { return "vk" }
-
 func (*Client) IsAuthError(err error) bool { return IsAuthError(err) }
 
 func (c *Client) engageLockout(d time.Duration) {
 	c.lockout.Store(time.Now().Add(d).Unix())
 }
 
-// fetchSerialized сериализует fetch и держит min-интервал между запросами (анти
-// rate-limit VK).
+// fetchSerialized сериализует fetch и держит min-интервал между запросами (анти rate-limit VK).
 func (c *Client) fetchSerialized(ctx context.Context, link string, streamID int) (string, string, []string, error) {
 	c.fetchMu.Lock()
 	defer c.fetchMu.Unlock()
+
+	if time.Now().Unix() < c.lockout.Load() {
+		return "", "", nil, fmt.Errorf("%w: %w", ErrCaptchaWaitRequired, ErrLockoutActive)
+	}
 
 	minInterval := c.minFetchIntervalFn()
 	elapsed := time.Since(c.lastFetchTime)
@@ -235,7 +227,7 @@ func (c *Client) fetchSerialized(ctx context.Context, link string, streamID int)
 		}
 	}
 	user, pass, addrs, err := c.fetch(ctx, link, streamID)
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !errors.Is(err, ErrLockoutActive) {
 		c.lastFetchTime = time.Now()
 	}
 	return user, pass, addrs, err

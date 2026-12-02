@@ -30,6 +30,7 @@ func (l *packetListener) Accept() (net.PacketConn, net.Addr, error) {
 	}
 	codec, err := l.newCodec()
 	if err != nil {
+		_ = pc.Close()
 		return nil, addr, err
 	}
 	return &RelayPacketConn{Relay: pc, Codec: codec}, addr, nil

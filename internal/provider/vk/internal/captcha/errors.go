@@ -8,14 +8,13 @@ import (
 // Error описывает ошибку VK API "captcha required" (error_code 14) и поля,
 // необходимые для решения challenge.
 type Error struct {
-	ErrorCode               int
-	ErrorMsg                string
-	CaptchaSid              string
-	RedirectURI             string
-	IsSoundCaptchaAvailable bool
-	SessionToken            string
-	CaptchaTs               string
-	CaptchaAttempt          string
+	ErrorCode      int
+	ErrorMsg       string
+	CaptchaSid     string
+	RedirectURI    string
+	SessionToken   string
+	CaptchaTs      string
+	CaptchaAttempt string
 }
 
 // ParseError извлекает captcha-challenge из payload ошибки VK API.
@@ -62,11 +61,6 @@ func ParseError(errData map[string]any) *Error {
 		}
 	}
 
-	isSound, ok := errData["is_sound_captcha_available"].(bool)
-	if !ok {
-		isSound = false
-	}
-
 	var captchaTs string
 	if tsFloat, ok := errData["captcha_ts"].(float64); ok {
 		captchaTs = fmt.Sprintf("%.0f", tsFloat)
@@ -82,14 +76,13 @@ func ParseError(errData map[string]any) *Error {
 	}
 
 	return &Error{
-		ErrorCode:               code,
-		ErrorMsg:                errorMsg,
-		CaptchaSid:              captchaSid,
-		RedirectURI:             redirectURI,
-		IsSoundCaptchaAvailable: isSound,
-		SessionToken:            sessionToken,
-		CaptchaTs:               captchaTs,
-		CaptchaAttempt:          captchaAttempt,
+		ErrorCode:      code,
+		ErrorMsg:       errorMsg,
+		CaptchaSid:     captchaSid,
+		RedirectURI:    redirectURI,
+		SessionToken:   sessionToken,
+		CaptchaTs:      captchaTs,
+		CaptchaAttempt: captchaAttempt,
 	}
 }
 

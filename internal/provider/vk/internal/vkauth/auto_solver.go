@@ -2,6 +2,7 @@ package vkauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -23,8 +24,7 @@ func (c *Client) defaultAutoSolve(
 	client tlsclient.HttpClient,
 	profile browserprofile.Profile,
 ) (string, error) {
-	log := captcha.Log()
-	log.Infof("[STREAM %d] [Captcha] Solving captcha (platform=%s)...", streamID, profile.Platform)
+	c.log.Infof("[STREAM %d] [Captcha] Solving captcha (platform=%s)...", streamID, profile.Platform)
 
 	if captchaErr.SessionToken == "" {
 		return "", fmt.Errorf("no session_token in redirect_uri for auto-solve")
@@ -37,7 +37,7 @@ func (c *Client) defaultAutoSolve(
 		return c.solveLegacyCaptcha(ctx, captchaErr, streamID, client, profile)
 	}
 
-	log.Infof("[STREAM %d] [Captcha] Capturing current browser PoW envelope...", streamID)
+	c.log.Infof("[STREAM %d] [Captcha] Capturing current browser PoW envelope...", streamID)
 	capturePow := c.powCapture
 	if capturePow == nil {
 		capturePow = manual.CapturePowViaProxy
@@ -46,34 +46,39 @@ func (c *Client) defaultAutoSolve(
 	browserPow, err := capturePow(captureCtx, captchaErr.RedirectURI, dialer, profile)
 	cancelCapture()
 	if err != nil {
-		log.Warnf("[STREAM %d] [Captcha] Browser PoW unavailable (%v); falling back to legacy automatic solver", streamID, err)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		c.log.Warnf("[STREAM %d] [Captcha] Browser PoW unavailable (%v); falling back to legacy automatic solver", streamID, err)
 		return c.solveLegacyCaptcha(ctx, captchaErr, streamID, client, profile)
 	}
-	successToken, err := captcha.SolveWithBrowserPow(ctx, captchaErr, streamID, client, profile, log, browserPow)
+	successToken, err := captcha.SolveWithBrowserPow(ctx, captchaErr, streamID, client, profile, c.log, browserPow)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		log.Warnf("[STREAM %d] [Captcha] Browser PoW solve failed (%v); falling back to legacy automatic solver", streamID, err)
+		if errors.Is(err, captcha.ErrUnavailable) || errors.Is(err, captcha.ErrSessionConsumed) {
+			return "", err
+		}
+		c.log.Warnf("[STREAM %d] [Captcha] Browser PoW solve failed (%v); falling back to legacy automatic solver", streamID, err)
 		return c.solveLegacyCaptcha(ctx, captchaErr, streamID, client, profile)
 	}
-	log.Infof("[STREAM %d] [Captcha] solver succeeded", streamID)
+	c.log.Infof("[STREAM %d] [Captcha] solver succeeded", streamID)
 	return successToken, nil
 }
 
-func (*Client) solveLegacyCaptcha(
+func (c *Client) solveLegacyCaptcha(
 	ctx context.Context,
 	captchaErr *captcha.Error,
 	streamID int,
 	client tlsclient.HttpClient,
 	profile browserprofile.Profile,
 ) (string, error) {
-	log := captcha.Log()
-	log.Infof("[STREAM %d] [Captcha] Using legacy automatic solver", streamID)
-	successToken, err := captcha.Solve(ctx, captchaErr, streamID, client, profile, log)
+	c.log.Infof("[STREAM %d] [Captcha] Using legacy automatic solver", streamID)
+	successToken, err := captcha.Solve(ctx, captchaErr, streamID, client, profile, c.log)
 	if err != nil {
 		return "", err
 	}
-	log.Infof("[STREAM %d] [Captcha] solver succeeded", streamID)
+	c.log.Infof("[STREAM %d] [Captcha] solver succeeded", streamID)
 	return successToken, nil
 }

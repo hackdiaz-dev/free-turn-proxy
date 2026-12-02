@@ -155,38 +155,20 @@ func (c *Client) solveCaptcha(
 		}
 		c.log.Infof("[STREAM %d] [Captcha] Triggering manual captcha fallback", streamID)
 		manualCtx, manualCancel := context.WithTimeout(ctx, 3*time.Minute)
-
-		type manualRes struct {
-			token string
-			err   error
-		}
-		resCh := make(chan manualRes, 1)
-		go func() {
-			t, e := c.manualSolve(manualCtx, captchaErr, c.dialer, profile)
-			resCh <- manualRes{t, e}
-		}()
-
-		select {
-		case res := <-resCh:
-			successToken = res.token
-			solveErr = res.err
-			if successToken != "" {
-				if solveErr != nil {
-					c.log.Debugf("[STREAM %d] [Captcha] Token received (ignoring cleanup error: %v)", streamID, solveErr)
-					solveErr = nil
-				}
-				c.log.Infof("[STREAM %d] [Captcha] Got token from browser", streamID)
-			} else if solveErr != nil {
-				c.log.Warnf("[STREAM %d] [Captcha] Manual solver error: %v", streamID, solveErr)
-			}
-		case <-manualCtx.Done():
-			if errors.Is(manualCtx.Err(), context.DeadlineExceeded) {
-				solveErr = fmt.Errorf("manual captcha timed out after 3m")
-			} else {
-				solveErr = fmt.Errorf("manual captcha interrupted: %w", manualCtx.Err())
-			}
-		}
+		successToken, solveErr = c.manualSolve(manualCtx, captchaErr, c.dialer, profile)
 		manualCancel()
+		if successToken != "" {
+			if solveErr != nil {
+				c.log.Debugf("[STREAM %d] [Captcha] Token received (ignoring cleanup error: %v)", streamID, solveErr)
+				solveErr = nil
+			}
+			c.log.Infof("[STREAM %d] [Captcha] Got token from browser", streamID)
+		} else if solveErr != nil {
+			if errors.Is(solveErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				solveErr = fmt.Errorf("manual captcha timed out after 3m")
+			}
+			c.log.Warnf("[STREAM %d] [Captcha] Manual solver error: %v", streamID, solveErr)
+		}
 	}
 
 	// Сессию свернули (стоп, смена сети, рецикл) - решателю просто не дали доработать.

@@ -143,6 +143,7 @@ func Start(configJSON string) error {
 	if current.Load() != nil {
 		return errors.New("already running")
 	}
+	waitFinishingLocked()
 	return startLocked(configJSON, 0, false)
 }
 
@@ -199,13 +200,16 @@ func SetDNSServers(servers string) {
 	dnsdial.SetUDPDNSServers(strings.Split(servers, ","))
 }
 
+func waitFinishingLocked() {
+	if prev := finishing.Swap(nil); prev != nil {
+		waitDone(prev.done, stopTimeout)
+	}
+}
+
 func stopLocked() {
 	l := current.Swap(nil)
 	if l == nil {
-		// Ожидание освобождения дескриптора сессией перед возможным Restart.
-		if prev := finishing.Swap(nil); prev != nil {
-			waitDone(prev.done, stopTimeout)
-		}
+		waitFinishingLocked()
 		lastStop.Store(&final{state: StateIdle})
 		return
 	}
@@ -257,7 +261,7 @@ func parseStartConfig(raw []byte, withTunnel bool) (*config.Client, error) {
 	if cfg.ClientID == "" {
 		return nil, errors.New("clientId is required")
 	}
-	if cfg.VK.ManualCaptcha && currentSink() == nil {
+	if cfg.VK.ManualOnly() && currentSink() == nil {
 		return nil, errors.New("manual captcha requires event sink")
 	}
 	if cfg.Tunnel.Enabled() && !withTunnel {
@@ -266,10 +270,35 @@ func parseStartConfig(raw []byte, withTunnel bool) (*config.Client, error) {
 	if withTunnel && cfg.Proxy.Mode == config.ProxyModeTCP {
 		return nil, ErrTCPModeRequiresStart
 	}
+	if withTunnel && !cfg.Tunnel.Enabled() {
+		return nil, errors.New("StartTunnel requires tunnel mode wg or awg")
+	}
 	return cfg, nil
 }
 
-func startLocked(configJSON string, tunFD int, withTunnel bool) error { //nolint:funlen // лимит превышен на 3 оператора из-за обработчиков капчи; разбиение ухудшит читаемость
+func makeCaptchaHandlers(logger *sinkLogger, captchaActive *atomic.Bool) (vk.ManualSolverFunc, vk.PowCaptureFunc) {
+	if currentSink() == nil {
+		return nil, nil
+	}
+	showManual := func(url string) {
+		captchaActive.Store(true)
+		logger.Debugf("[Captcha] manual interaction required; showing verification page")
+		emitCaptcha(url, true)
+	}
+	showAuto := func(url string) {
+		captchaActive.Store(true)
+		logger.Debugf("[Captcha] automatic check started; loading verification page without opening a dialog")
+		emitCaptcha(url, false)
+	}
+	hide := func() {
+		captchaActive.Store(false)
+		logger.Debugf("[Captcha] verification page closed")
+		emitCaptcha("", false)
+	}
+	return vk.ProxyManualSolver(showManual, hide), vk.ProxyPowCapture(showAuto, hide)
+}
+
+func startLocked(configJSON string, tunFD int, withTunnel bool) error {
 	// До backend.Up дескриптор закрывается при ошибке инициализации.
 	ownFD := withTunnel
 	defer func() {
@@ -295,27 +324,7 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error { //nolint
 	}
 
 	var captchaActive atomic.Bool
-	var solver vk.ManualSolverFunc
-	var powCapture vk.PowCaptureFunc
-	if currentSink() != nil {
-		showManualCaptcha := func(url string) {
-			captchaActive.Store(true)
-			logger.Debugf("[Captcha] manual interaction required; showing verification page")
-			emitCaptcha(url, true)
-		}
-		showAutoCaptcha := func(url string) {
-			captchaActive.Store(true)
-			logger.Debugf("[Captcha] automatic check started; loading verification page without opening a dialog")
-			emitCaptcha(url, false)
-		}
-		hideCaptcha := func() {
-			captchaActive.Store(false)
-			logger.Debugf("[Captcha] verification page closed")
-			emitCaptcha("", false)
-		}
-		solver = vk.ProxyManualSolver(showManualCaptcha, hideCaptcha)
-		powCapture = vk.ProxyPowCapture(showAutoCaptcha, hideCaptcha)
-	}
+	solver, powCapture := makeCaptchaHandlers(logger, &captchaActive)
 
 	deps := session.Deps{
 		Logger:        logger,
@@ -363,13 +372,16 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error { //nolint
 		runErr := safego.Call(logger, func() error { return sess.Run(ctx) })
 		cancel()
 
-		// Публикация до CAS для синхронизации с параллельным Stop.
+		// Публикация до CAS для синхронизации с параллельным Stop/Start.
 		finishing.Store(l)
+		defer finishing.CompareAndSwap(l, nil)
 		if !current.CompareAndSwap(l, nil) {
-			finishing.CompareAndSwap(l, nil)
 			return
 		}
 		closeTunnel(l.tunnel)
+		if current.Load() != nil {
+			return
+		}
 		if runErr != nil {
 			lastStop.Store(&final{state: StateError, errMsg: runErr.Error(), total: l.total})
 			return

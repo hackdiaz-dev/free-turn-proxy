@@ -3,7 +3,6 @@ package vkauth
 import (
 	"errors"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pion/stun/v3"
@@ -13,8 +12,8 @@ type StreamCredentialsCache struct {
 	creds         TurnCredentials
 	mutex         sync.RWMutex
 	fetchMu       sync.Mutex
-	errorCount    atomic.Int32
-	lastErrorTime atomic.Int64
+	errorCount    int32
+	lastErrorTime int64
 }
 
 func (c *StreamCredentialsCache) lookup(link string, streamID int) (TurnCredentials, []string, bool) {
@@ -81,13 +80,36 @@ func (s *Store) Get(streamID int) *StreamCredentialsCache {
 
 func (c *StreamCredentialsCache) Invalidate() bool {
 	c.mutex.Lock()
+	defer c.mutex.Unlock()
 	had := c.creds.Username != ""
 	c.creds = TurnCredentials{}
-	c.mutex.Unlock()
-
-	c.errorCount.Store(0)
-	c.lastErrorTime.Store(0)
+	c.errorCount = 0
+	c.lastErrorTime = 0
 	return had
+}
+
+func (c *StreamCredentialsCache) resetErrors() {
+	c.mutex.Lock()
+	c.errorCount = 0
+	c.mutex.Unlock()
+}
+
+func (c *StreamCredentialsCache) recordAuthError(now int64) (count int32, invalidated bool) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if now-c.lastErrorTime > int64(ErrorWindow.Seconds()) {
+		c.errorCount = 0
+	}
+	c.errorCount++
+	c.lastErrorTime = now
+	count = c.errorCount
+	if count >= MaxCacheErrors {
+		c.creds = TurnCredentials{}
+		c.errorCount = 0
+		c.lastErrorTime = 0
+		return count, true
+	}
+	return count, false
 }
 
 func IsAuthError(err error) bool {

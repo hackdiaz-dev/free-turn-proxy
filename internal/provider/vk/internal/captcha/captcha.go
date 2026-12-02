@@ -44,7 +44,8 @@ var (
 	errCaptchaRateLimit = errors.New("captcha session rate limit reached")
 	errCaptchaBot       = errors.New("captcha bot challenge")
 
-	ErrUnavailable = errors.New("captcha unavailable")
+	ErrUnavailable     = errors.New("captcha unavailable")
+	ErrSessionConsumed = errors.New("captcha session token consumed")
 
 	captchaMaxAttempts = 2
 )
@@ -191,9 +192,14 @@ func solve(
 			return token, nil
 		}
 		l.Debugf("[STREAM %d] [Captcha] solve attempt %d failed: %v", streamID, attempt, solveErr)
-		// Повторяем только то, что не дошло до check.
-		if s.checked || errors.Is(solveErr, errCaptchaRateLimit) || errors.Is(solveErr, errCaptchaBot) {
+		if s.checked {
+			return "", fmt.Errorf("%w: %w", ErrSessionConsumed, solveErr)
+		}
+		if errors.Is(solveErr, errCaptchaRateLimit) || errors.Is(solveErr, errCaptchaBot) || errors.Is(solveErr, errInvalidBrowserPow) {
 			return "", solveErr
+		}
+		if attempt == captchaMaxAttempts {
+			break
 		}
 
 		backoffSteps := min(attempt, 10)
@@ -208,7 +214,27 @@ func solve(
 	return "", fmt.Errorf("captcha attempts exhausted: %w", solveErr)
 }
 
-func (s *captchaSession) solveOnce(captchaErr *Error) (string, error) { //nolint:funlen // лимит превышен на 4 оператора из-за ветки browser PoW; разбиение ухудшит читаемость
+func (s *captchaSession) resolvePow(html string, p powParams) error {
+	s.logger().Debugf("[Captcha] solving pow difficulty=%d", p.Difficulty)
+	if s.browserPow != "" {
+		var err error
+		s.powHash, s.profile, err = parseBrowserPow(s.profile, s.browserPow, p)
+		return err
+	}
+	// Браузер тянет подресурсы параллельно с исполнением PoW-скрипта.
+	assets := parsePageAssets(html)
+	assetsDone := make(chan struct{})
+	go func() {
+		defer close(assetsDone)
+		s.loadAssets(assets)
+	}()
+	defer func() { <-assetsDone }()
+	var err error
+	s.powHash, err = s.powEnvelope(p)
+	return err
+}
+
+func (s *captchaSession) solveOnce(captchaErr *Error) (string, error) {
 	s.domain = captchaDomainFromRedirectURI(captchaErr.RedirectURI)
 	s.setPageURL(captchaErr.RedirectURI)
 	s.logger().Debugf("[Captcha] using domain=%s page=%s", s.domain, SafeURL(s.pageURL))
@@ -224,36 +250,12 @@ func (s *captchaSession) solveOnce(captchaErr *Error) (string, error) { //nolint
 		s.logger().Debugf("[Captcha] page parse failed: %v (bytes=%d); pow script near: %s", err, len(html), powSnippet(html))
 		return "", err
 	}
-
-	// Браузер тянет подресурсы параллельно с исполнением скрипта, не после него.
-	s.logger().Debugf("[Captcha] solving pow difficulty=%d", page.Pow.Difficulty)
-	if s.browserPow != "" {
-		s.powHash, err = validateBrowserPow(s.browserPow, page.Pow)
-		if err != nil {
-			return "", err
-		}
-		s.profile = profileFromBrowserPow(s.profile, s.browserPow)
-	}
-
-	assets := parsePageAssets(html)
-	assetsDone := make(chan struct{})
-	go func() {
-		defer close(assetsDone)
-		s.loadAssets(assets)
-	}()
-	// Ранний выход не оставляет догрузку в фоне следующей попытки.
-	defer func() { <-assetsDone }()
-	if s.browserPow == "" {
-		s.powHash, err = s.powEnvelope(page.Pow)
-		if err != nil {
-			return "", err
-		}
+	if err = s.resolvePow(html, page.Pow); err != nil {
+		return "", err
 	}
 
 	s.debugInfo = page.DebugInfo
 	s.logger().Debugf("[Captcha] debug_info=%s", s.debugInfo)
-
-	<-assetsDone
 
 	if page.Init.APIHost != "" {
 		s.apiHost = page.Init.APIHost

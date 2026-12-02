@@ -65,6 +65,8 @@ type VKOpts struct {
 	Platform        Platform
 }
 
+func (o VKOpts) ManualOnly() bool { return o.ManualCaptcha || !o.AutoCaptcha }
+
 type ProviderOpts struct {
 	Name string
 }
