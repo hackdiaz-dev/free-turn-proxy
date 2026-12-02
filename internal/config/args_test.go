@@ -26,7 +26,7 @@ func TestClientArgsRoundTrip(t *testing.T) {
 		{"vk extras", append(validClientArgs(), "-manual-captcha", "-platform", "mobile")},
 		{"advanced captcha", append(validClientArgs(), "-advanced-captcha")},
 		{"multi links", []string{"-peer", "1.2.3.4:5000", "-links", "https://vk.ru/call/join/A,https://vk.ru/call/join/B"}},
-		{"misc", append(validClientArgs(), "-client-id", "deadbeef", "-listen", "127.0.0.1:1080", "-debug")},
+		{"misc", append(validClientArgs(), "-client-id", "deadbeef", "-listen", "127.0.0.1:1080", "-routes", "-debug")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -13,7 +13,8 @@ import (
 	manualcaptcha "github.com/samosvalishe/free-turn-proxy/internal/provider/vk/internal/captcha/manual"
 )
 
-var proxyManualMu sync.Mutex
+// Порт 8765 один на процесс: канальный семафор позволяет отменять ожидание по ctx.
+var captchaPageSem = make(chan struct{}, 1)
 var proxyPowCooldownMu sync.Mutex
 var proxyPowCooldownUntil time.Time
 
@@ -31,40 +32,61 @@ func ProxyManualSolver(show func(url string), hide func()) ManualSolverFunc {
 			return "", err
 		}
 		defer unlock()
-		if hide != nil {
-			defer hide()
-		}
+		present, finish := wrapPresenter(show, hide)
+		defer finish()
 
-		return manualcaptcha.SolveViaProxyWithPresenter(ctx, e.RedirectURI, dialer, profile, show)
+		return manualcaptcha.SolveViaProxyWithPresenter(ctx, e.RedirectURI, dialer, profile, present)
 	}
 }
 
-// lockCaptchaPage занимает локальную страницу капчи (порт 8765 один на процесс). С несколькими
-// -links у каждой ссылки свой провайдер и своя капча: без очереди второй провайдер получает
-// "bind: address already in use" и засчитывает это как проваленную ручную капчу.
-// Пока ждали, сессию могли свернуть или вышел таймаут ручной капчи - тогда страницу не
-// поднимаем, иначе пользователю покажется капча, которую уже никто не ждёт.
+func wrapPresenter(show func(url string), hide func()) (present func(string), finish func()) {
+	shown := false
+	present = func(url string) {
+		shown = true
+		if show != nil {
+			show(url)
+		}
+	}
+	finish = func() {
+		if shown && hide != nil {
+			hide()
+		}
+	}
+	return present, finish
+}
+
+// lockCaptchaPage ставит multi-link провайдеры в очередь на порт 8765 с отменой по ctx.
 func lockCaptchaPage(ctx context.Context) (unlock func(), err error) {
-	proxyManualMu.Lock()
 	if err := ctx.Err(); err != nil {
-		proxyManualMu.Unlock()
 		return nil, err
 	}
-	return proxyManualMu.Unlock, nil
+	select {
+	case captchaPageSem <- struct{}{}:
+		return func() { <-captchaPageSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
-// ProxyPowCapture exposes the in-app browser to the automatic PoW capture flow.
+func tryLockCaptchaPage() (func(), bool) {
+	select {
+	case captchaPageSem <- struct{}{}:
+		return func() { <-captchaPageSem }, true
+	default:
+		return nil, false
+	}
+}
+
+// ProxyPowCapture прокидывает встроенный браузер приложения в автозахват PoW.
 func ProxyPowCapture(show func(url string), hide func()) PowCaptureFunc {
 	return lockedPowCapture(func(ctx context.Context, redirectURI string, dialer net.Dialer, profile browserprofile.Profile) (string, error) {
-		if hide != nil {
-			defer hide()
-		}
-		return manualcaptcha.CapturePowViaProxyWithPresenter(ctx, redirectURI, dialer, profile, show)
+		present, finish := wrapPresenter(show, hide)
+		defer finish()
+		return manualcaptcha.CapturePowViaProxyWithPresenter(ctx, redirectURI, dialer, profile, present)
 	})
 }
 
-// DefaultPowCapture - захват PoW для CLI: страница открывается в системном браузере, с той же
-// очередью и паузой после сбоя, что и у ProxyPowCapture.
+// DefaultPowCapture - захват PoW для CLI через системный браузер с очередью и кулдауном.
 func DefaultPowCapture(ctx context.Context, redirectURI string, dialer net.Dialer, profile browserprofile.Profile) (string, error) {
 	return lockedPowCapture(manualcaptcha.CapturePowViaProxy)(ctx, redirectURI, dialer, profile)
 }
@@ -80,24 +102,26 @@ func lockedPowCapture(capture PowCaptureFunc) PowCaptureFunc {
 		if cooldown > 0 {
 			return "", fmt.Errorf("browser pow capture cooling down for %s after previous capture failure", cooldown.Round(time.Second))
 		}
-		// A missing background WebView must not queue every concurrent auth stream
-		// behind a 12-second wait. Let this request fall back to the legacy solver.
-		if !proxyManualMu.TryLock() {
+		// Не держим параллельные потоки в очереди на фоновый WebView - сразу отдаем в legacy.
+		unlock, ok := tryLockCaptchaPage()
+		if !ok {
 			return "", fmt.Errorf("browser pow capture already in progress")
 		}
-		defer proxyManualMu.Unlock()
+		defer unlock()
 		pow, err := capture(ctx, redirectURI, dialer, profile)
 		recordPowCaptureResult(err)
 		return pow, err
 	}
 }
 
-// recordPowCaptureResult обновляет паузу после попытки захвата PoW.
-// Отмена контекста (перезапуск релея, остановка) не считается сбоем захвата.
+// recordPowCaptureResult ставит паузу после сбоя захвата PoW; отмена ctx не трогает кулдаун.
 func recordPowCaptureResult(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	proxyPowCooldownMu.Lock()
 	defer proxyPowCooldownMu.Unlock()
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil {
 		proxyPowCooldownUntil = time.Time{}
 		return
 	}

@@ -60,20 +60,12 @@ func injectScriptTag(localOrigin, upstreamOrigin, resultPath, powCapturePath str
 	return "\n<script>window.__ftpCaptcha=" + string(cfg) + ";</script>\n<script>\n" + injectJS + "</script>\n"
 }
 
-func newPowCapturePath() (string, error) {
+func newSecretPath(prefix string) (string, error) {
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
-		return "", fmt.Errorf("generate captcha PoW capture token: %w", err)
+		return "", fmt.Errorf("generate captcha callback token: %w", err)
 	}
-	return "/local-captcha-pow/" + base64.RawURLEncoding.EncodeToString(secret[:]), nil
-}
-
-func newCaptchaResultPath() (string, error) {
-	var secret [32]byte
-	if _, err := rand.Read(secret[:]); err != nil {
-		return "", fmt.Errorf("generate captcha result token: %w", err)
-	}
-	return "/local-captcha-result/" + base64.RawURLEncoding.EncodeToString(secret[:]), nil
+	return prefix + base64.RawURLEncoding.EncodeToString(secret[:]), nil
 }
 
 type browserCommand struct {
@@ -119,7 +111,6 @@ func isAllowedProxyHost(hostname string) bool {
 	allowed := []string{
 		".vk.com", ".vk.ru", ".vkontakte.ru",
 		".userapi.com", ".okcdn.ru", ".mycdn.me",
-		".api.vk.com", ".api.vk.ru",
 	}
 	for _, suffix := range allowed {
 		if strings.HasSuffix(hostname, suffix) || hostname == suffix[1:] {
@@ -132,6 +123,15 @@ func isAllowedProxyHost(hostname string) bool {
 func isLocalCaptchaHost(host string) bool {
 	for _, localHost := range localCaptchaHosts() {
 		if strings.EqualFold(host, localHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalCaptchaOrigin(origin string) bool {
+	for _, localHost := range localCaptchaHosts() {
+		if strings.EqualFold(origin, "http://"+localHost) {
 			return true
 		}
 	}
@@ -264,14 +264,17 @@ var htmlURLAttrSingleRe = regexp.MustCompile(`(?i)((?:src|href|action)\s*=\s*)'(
 var htmlScriptContentRe = regexp.MustCompile(`(?is)(<script[^>]*>)(.*?)(</script>)`)
 var htmlStyleContentRe = regexp.MustCompile(`(?is)(<style[^>]*>)(.*?)(</style>)`)
 
-// pathProxyURL keeps the original host and path visible to the browser, so
-// relative assets requested by webpack resolve against the correct CDN path.
+// pathProxyURL сохраняет хост и путь, чтобы относительные чанки webpack резолвились в нужный каталог CDN.
 func pathProxyURL(abs string) string {
 	u, err := neturl.Parse(abs)
-	if err != nil || u.Host == "" || u.Scheme != "https" {
+	if err != nil || u.Host == "" || u.Scheme != "https" || u.User != nil {
 		return "/generic_proxy?proxy_url=" + neturl.QueryEscape(abs)
 	}
-	p := "/_p/" + u.Host + u.EscapedPath()
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	p := "/_p/" + u.Host + path
 	if u.RawQuery != "" {
 		p += "?" + u.RawQuery
 	}
@@ -407,7 +410,11 @@ func startCaptchaServer(ctx context.Context, srv *http.Server, logPrefix string)
 
 // runCaptchaServerAndWait открывает браузер и ждёт токен решения.
 // При срабатывании ctx возвращает ctx.Err(); в обоих случаях HTTP-сервер останавливается.
-func runCaptchaServerAndWait(ctx context.Context, handler http.Handler, captchaURL string, keyCh <-chan string, logPrefix string, present func(string)) (string, error) {
+func runCaptchaServerAndWait(ctx context.Context, handler http.Handler, captchaURL string, keyCh <-chan string, capturePow bool, present func(string)) (string, error) {
+	logPrefix := "[Captcha Proxy]"
+	if capturePow {
+		logPrefix = "[Captcha PoW]"
+	}
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 
 	if err := startCaptchaServer(ctx, srv, logPrefix); err != nil {
@@ -420,33 +427,30 @@ func runCaptchaServerAndWait(ctx context.Context, handler http.Handler, captchaU
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer shutCancel()
 		if err := srv.Shutdown(shutCtx); err != nil {
-			Log().Warnf("%s: shutdown warning: %v", logPrefix, err)
+			Log().Warnf("%s shutdown warning: %v", logPrefix, err)
 		}
 	}()
 
-	powCapture := strings.Contains(logPrefix, "PoW capture")
-	if powCapture {
-		Log().Infof("%s: waiting for browser PoW computation at %s", logPrefix, captcha.SafeURL(captchaURL))
-		// Полный адрес (session_token в query) - только в -debug: для хоста, который открывает
-		// страницу сам (скрытый WebView приложения, запускающего CLI), а не браузером из present.
-		Log().Debugf("%s: browser PoW page %s", logPrefix, captchaURL)
+	if capturePow {
+		Log().Infof("%s waiting for browser PoW computation at %s", logPrefix, captcha.SafeURL(captchaURL))
+		// Полный адрес (session_token в query) - только в -debug для хоста со скрытым WebView.
+		Log().Debugf("%s browser PoW page %s", logPrefix, captchaURL)
 	} else {
-		Log().Warnf("%s: ACTION REQUIRED: manual captcha solving needed", logPrefix)
-		Log().Warnf("%s: if the browser did not open, go to %s", logPrefix, localCaptchaOrigin())
+		Log().Warnf("%s ACTION REQUIRED: manual captcha solving needed", logPrefix)
+		Log().Warnf("%s if the browser did not open, go to %s", logPrefix, localCaptchaOrigin())
 	}
 
 	present(captchaURL)
 
 	select {
 	case key := <-keyCh:
-		if powCapture {
-			// Страницу можно закрывать: сервер останавливается следом.
-			Log().Infof("%s: browser PoW received", logPrefix)
+		if capturePow {
+			Log().Infof("%s browser PoW received", logPrefix)
 		}
 		return key, nil
 	case <-ctx.Done():
-		if powCapture {
-			Log().Infof("%s: browser PoW wait ended: %v", logPrefix, ctx.Err())
+		if capturePow {
+			Log().Infof("%s browser PoW wait ended: %v", logPrefix, ctx.Err())
 		}
 		return "", ctx.Err()
 	}
@@ -556,29 +560,44 @@ func SolveViaProxyWithPresenter(ctx context.Context, redirectURI string, dialer 
 	return solveViaProxy(ctx, redirectURI, dialer, profile, present, false)
 }
 
+type proxyTargetKey struct{}
+
+var strippedSecurityHeaders = []string{
+	"Content-Security-Policy",
+	"Content-Security-Policy-Report-Only",
+	"X-Content-Security-Policy",
+	"X-WebKit-CSP",
+	"Cross-Origin-Opener-Policy",
+	"Cross-Origin-Embedder-Policy",
+	"Cross-Origin-Resource-Policy",
+	"X-Frame-Options",
+	"Strict-Transport-Security",
+	"Alt-Svc",
+}
+
+func stripSecurityHeaders(h http.Header) {
+	for _, name := range strippedSecurityHeaders {
+		h.Del(name)
+	}
+}
+
 func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, profile browserprofile.Profile, present func(string), capturePow bool) (string, error) {
 	tokenCh := make(chan string, 1)
 	powCh := make(chan string, 1)
-	var resultPath string
-	if !capturePow {
-		var err error
-		resultPath, err = newCaptchaResultPath()
-		if err != nil {
-			return "", err
-		}
-	}
-	powCapturePath := ""
+	var resultPath, powCapturePath string
+	var err error
 	if capturePow {
-		var err error
-		powCapturePath, err = newPowCapturePath()
-		if err != nil {
-			return "", err
-		}
+		powCapturePath, err = newSecretPath("/local-captcha-pow/")
+	} else {
+		resultPath, err = newSecretPath("/local-captcha-result/")
+	}
+	if err != nil {
+		return "", err
 	}
 
 	targetURL, err := neturl.Parse(redirectURI)
 	if err != nil {
-		return "", fmt.Errorf("invalid redirect URI: %v", err)
+		return "", fmt.Errorf("invalid redirect URI: %w", err)
 	}
 
 	// Апстрим уходит с TLS-отпечатком персоны: браузерный UA поверх Go-JA3 сам по
@@ -618,9 +637,10 @@ func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, p
 				Log().Debugf("[Captcha Proxy] %s %d | Content-Type: %q, Encoding: %q", res.Request.Method, res.StatusCode, contentType, contentEncoding)
 			}
 
-			shouldInspectBody := strings.Contains(contentType, "text/html") ||
-				strings.Contains(contentType, "application/xhtml+xml") ||
-				strings.Contains(res.Request.URL.Path, "captchaNotRobot.check")
+			isHTML := strings.Contains(contentType, "text/html") ||
+				strings.Contains(contentType, "application/xhtml+xml")
+			shouldInspectBody := isHTML ||
+				(!capturePow && strings.Contains(res.Request.URL.Path, "captchaNotRobot.check"))
 
 			if !shouldInspectBody {
 				return nil
@@ -651,22 +671,8 @@ func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, p
 				notifyKey(tokenCh, extractSuccessToken(bodyBytes))
 			}
 
-			if strings.Contains(contentType, "text/html") {
-				for _, headerName := range []string{
-					"Content-Security-Policy",
-					"Content-Security-Policy-Report-Only",
-					"X-Content-Security-Policy",
-					"X-WebKit-CSP",
-					"Cross-Origin-Opener-Policy",
-					"Cross-Origin-Embedder-Policy",
-					"Cross-Origin-Resource-Policy",
-					"X-Frame-Options",
-					"Strict-Transport-Security",
-					"Alt-Svc",
-				} {
-					res.Header.Del(headerName)
-				}
-
+			if isHTML {
+				stripSecurityHeaders(res.Header)
 				bodyBytes = []byte(rewriteCaptchaHTMLMode(string(bodyBytes), targetURL, resultPath, powCapturePath))
 			}
 
@@ -682,16 +688,52 @@ func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, p
 	}
 
 	mux := http.NewServeMux()
-	if !capturePow {
-		mux.HandleFunc(resultPath, captchaResultHandler(resultPath, tokenCh))
-	}
 	if capturePow {
 		mux.HandleFunc("/local-captcha-pow/", powCaptureHandler(powCapturePath, powCh))
+	} else {
+		mux.HandleFunc("/local-captcha-result/", captchaResultHandler(resultPath, tokenCh))
 	}
 
+	genericReverse := &httputil.ReverseProxy{
+		Transport: transport,
+		Rewrite: func(req *httputil.ProxyRequest) {
+			targetParsed, ok := req.In.Context().Value(proxyTargetKey{}).(*neturl.URL)
+			if !ok {
+				return
+			}
+			req.Out.URL.Path = targetParsed.Path
+			req.Out.URL.RawPath = targetParsed.RawPath
+			req.Out.URL.RawQuery = targetParsed.RawQuery
+			rewriteProxyRequest(req.Out, targetParsed)
+		},
+		ModifyResponse: func(res *http.Response) error {
+			rewriteProxyCookies(res.Header)
+			stripSecurityHeaders(res.Header)
+			res.Header.Set("Access-Control-Allow-Origin", "*")
+			if res.StatusCode >= 300 && res.StatusCode < 400 {
+				if loc := res.Header.Get("Location"); loc != "" {
+					if u, err := res.Request.URL.Parse(loc); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.User == nil && isAllowedProxyHost(u.Hostname()) {
+						res.Header.Set("Location", pathProxyURL(u.String()))
+					} else {
+						res.Header.Del("Location")
+					}
+				}
+			}
+			if !capturePow && strings.Contains(res.Request.URL.String(), "captchaNotRobot.check") {
+				bodyBytes, readErr := io.ReadAll(res.Body)
+				if readErr == nil {
+					_ = res.Body.Close()
+					res.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+					res.ContentLength = int64(len(bodyBytes))
+					res.Header.Set("Content-Length", fmt.Sprint(len(bodyBytes)))
+					notifyKey(tokenCh, extractSuccessToken(bodyBytes))
+				}
+			}
+			return nil
+		},
+	}
 	serveGeneric := func(w http.ResponseWriter, r *http.Request, targetParsed *neturl.URL) {
-		targetAuthURL := targetParsed.String()
-		if targetParsed.Host == "" {
+		if targetParsed.Host == "" || targetParsed.User != nil || (targetParsed.Scheme != "https" && targetParsed.Scheme != "http") {
 			http.Error(w, "Bad URL", http.StatusBadRequest)
 			return
 		}
@@ -699,60 +741,20 @@ func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, p
 			http.Error(w, "Forbidden host", http.StatusForbidden)
 			return
 		}
-		genericReverse := &httputil.ReverseProxy{
-			Transport: transport,
-			Rewrite: func(req *httputil.ProxyRequest) {
-				req.Out.URL.Path = targetParsed.Path
-				req.Out.URL.RawPath = targetParsed.RawPath
-				req.Out.URL.RawQuery = targetParsed.RawQuery
-				rewriteProxyRequest(req.Out, targetParsed)
-			},
-			ModifyResponse: func(res *http.Response) error {
-				// Remove security headers that block proxied cross-origin static assets.
-				for _, h := range []string{
-					"Content-Security-Policy",
-					"Content-Security-Policy-Report-Only",
-					"X-Content-Security-Policy",
-					"X-WebKit-CSP",
-					"Cross-Origin-Opener-Policy",
-					"Cross-Origin-Embedder-Policy",
-					"Cross-Origin-Resource-Policy",
-					"X-Frame-Options",
-					"Strict-Transport-Security",
-				} {
-					res.Header.Del(h)
-				}
-				res.Header.Set("Access-Control-Allow-Origin", "*")
-				if strings.Contains(targetAuthURL, "captchaNotRobot.check") {
-					bodyBytes, readErr := io.ReadAll(res.Body)
-					if readErr == nil {
-						_ = res.Body.Close()
-						res.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-						res.ContentLength = int64(len(bodyBytes))
-						res.Header.Set("Content-Length", fmt.Sprint(len(bodyBytes)))
-						if !capturePow {
-							notifyKey(tokenCh, extractSuccessToken(bodyBytes))
-						}
-					}
-				}
-				return nil
-			},
-		}
-		genericReverse.ServeHTTP(w, r)
+		genericReverse.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), proxyTargetKey{}, targetParsed)))
 	}
 	mux.HandleFunc("/generic_proxy", func(w http.ResponseWriter, r *http.Request) {
 		targetParsed, err := neturl.Parse(r.URL.Query().Get("proxy_url"))
-		if err != nil || targetParsed.Host == "" {
+		if err != nil {
 			http.Error(w, "Bad URL", http.StatusBadRequest)
 			return
 		}
 		serveGeneric(w, r, targetParsed)
 	})
 	mux.HandleFunc("/_p/", func(w http.ResponseWriter, r *http.Request) {
-		// Preserve the upstream path so webpack-relative chunks resolve to their CDN directory.
 		escaped := strings.TrimPrefix(r.URL.EscapedPath(), "/_p/")
 		host, path, ok := strings.Cut(escaped, "/")
-		if !ok || host == "" {
+		if !ok || host == "" || strings.Contains(host, "@") {
 			http.Error(w, "Bad URL", http.StatusBadRequest)
 			return
 		}
@@ -771,27 +773,29 @@ func solveViaProxy(ctx context.Context, redirectURI string, dialer net.Dialer, p
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		Log().Debugf("[Captcha Proxy] HTTP %s %s", r.Method, r.URL.Path)
 		if r.URL.Path == "/" && targetURL.Path != "" && targetURL.Path != "/" && r.URL.RawQuery == "" {
-			// не логируем полный redirect URL - шум в консоли
 			http.Redirect(w, r, localCaptchaURLForTarget(targetURL), http.StatusTemporaryRedirect)
 			return
 		}
 		proxy.ServeHTTP(w, r)
 	})
 
-	logPrefix := "proxy HTTP server error"
-	if capturePow {
-		logPrefix = "captcha PoW capture server error"
-	}
 	resultCh := (<-chan string)(tokenCh)
 	if capturePow {
 		resultCh = powCh
 	}
-	return runCaptchaServerAndWait(ctx, mux, localCaptchaURLForTarget(targetURL), resultCh, logPrefix, present)
+	return runCaptchaServerAndWait(ctx, mux, localCaptchaURLForTarget(targetURL), resultCh, capturePow, present)
+}
+
+func isValidLocalCallback(r *http.Request, expectedPath string) bool {
+	if subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte(expectedPath)) != 1 {
+		return false
+	}
+	return isLocalCaptchaHost(r.Host) && isLocalCaptchaOrigin(r.Header.Get("Origin"))
 }
 
 func powCaptureHandler(expectedPath string, keyCh chan<- string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte(expectedPath)) != 1 {
+		if !isValidLocalCallback(r, expectedPath) {
 			http.NotFound(w, r)
 			return
 		}
@@ -820,7 +824,7 @@ func powCaptureHandler(expectedPath string, keyCh chan<- string) http.HandlerFun
 
 func captchaResultHandler(expectedPath string, keyCh chan<- string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte(expectedPath)) != 1 || !isLocalCaptchaHost(r.Host) || r.Header.Get("Origin") != localCaptchaOrigin() {
+		if !isValidLocalCallback(r, expectedPath) {
 			http.NotFound(w, r)
 			return
 		}
@@ -841,10 +845,10 @@ func captchaResultHandler(expectedPath string, keyCh chan<- string) http.Handler
 			return
 		}
 		Log().Infof("[Captcha] received success token from browser (%d bytes)", len(token))
-		notifyKey(keyCh, token)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = fmt.Fprint(w, "ok")
+		notifyKey(keyCh, token)
 	}
 }
 

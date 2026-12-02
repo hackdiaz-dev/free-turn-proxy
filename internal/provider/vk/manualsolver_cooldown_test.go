@@ -18,19 +18,24 @@ func TestRecordPowCaptureResult(t *testing.T) {
 	t.Cleanup(func() { recordPowCaptureResult(nil) })
 
 	tests := []struct {
-		name string
-		err  error
-		want bool
+		name      string
+		preFailed bool
+		err       error
+		want      bool
 	}{
-		{"success", nil, false},
-		{"canceled", context.Canceled, false},
-		{"wrapped canceled", fmt.Errorf("capture: %w", context.Canceled), false},
-		{"deadline", context.DeadlineExceeded, true},
-		{"other", errors.New("boom"), true},
+		{"success clears", true, nil, false},
+		{"canceled does not start", false, context.Canceled, false},
+		{"wrapped canceled does not start", false, fmt.Errorf("capture: %w", context.Canceled), false},
+		{"canceled preserves existing", true, context.Canceled, true},
+		{"deadline starts", false, context.DeadlineExceeded, true},
+		{"other starts", false, errors.New("boom"), true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			recordPowCaptureResult(errors.New("previous failure"))
+			recordPowCaptureResult(nil)
+			if tc.preFailed {
+				recordPowCaptureResult(errors.New("previous failure"))
+			}
 			recordPowCaptureResult(tc.err)
 			if got := cooldownActive(); got != tc.want {
 				t.Fatalf("cooldown active = %v, want %v", got, tc.want)

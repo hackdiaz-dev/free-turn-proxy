@@ -140,38 +140,66 @@ func TestPowEnvelope(t *testing.T) {
 
 	hash, nonce := solvePoW(context.Background(), "input", 1)
 	want := `{"hash":"` + hash + `","nonce":` + strconv.Itoa(nonce) +
-		`,"error":"","duration_ms":` + strconv.FormatInt(powDurationMs(nonce), 10) +
+		`,"duration_ms":` + strconv.FormatInt(powDurationMs(nonce), 10) +
 		`,"telemetry":` + goldenTelemetry + `,"tel_hash":"` + goldenTelHash + `"}`
 	if string(raw) != want {
 		t.Fatalf("envelope =\n%s\nwant\n%s", raw, want)
 	}
 }
 
-func TestValidateBrowserPow(t *testing.T) {
+func TestParseBrowserPow(t *testing.T) {
 	p := powParams{Input: "challenge-input", Difficulty: 2, Prefix: "v2."}
 	value := makeBrowserPowEnvelope(t, p)
 
-	got, err := validateBrowserPow(value, p)
+	base := browserprofile.For(browserprofile.Desktop, browserprofile.Identity{Seed: "seed"})
+	got, prof, err := parseBrowserPow(base, value, p)
 	if err != nil {
-		t.Fatalf("validateBrowserPow() error = %v", err)
+		t.Fatalf("parseBrowserPow() error = %v", err)
 	}
 	if got != value {
-		t.Fatalf("validateBrowserPow() = %q, want original envelope", got)
+		t.Fatalf("parseBrowserPow() = %q, want original envelope", got)
+	}
+	if prof.UserAgent != "fixture" {
+		t.Fatalf("UserAgent = %q, want fixture", prof.UserAgent)
+	}
+	if prof.SecChUa != "" || prof.SecChUaPlatform != "" || prof.SecChUaMobile != "" {
+		t.Fatalf("non-Chromium browser kept Chrome Client Hints: %+v", prof)
 	}
 }
 
-func TestValidateBrowserPowRejectsInvalidDifficulty(t *testing.T) {
+func TestParseBrowserPowNonDotPrefixAndChromiumHints(t *testing.T) {
+	p := powParams{Input: "challenge-input", Difficulty: 2, Prefix: "v3_"}
+	telemetry := json.RawMessage(`{"ua":{"ok":true,"result":{"userAgent":"Chrome/130","userAgentData":{"brands":[{"brand":"Chromium","version":"130"}],"platform":"Linux","mobile":false}}}}`)
+	telHash, err := telemetryHash(telemetry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := makeBrowserPowValue(t, p, telemetry, telHash)
+
+	got, prof, err := parseBrowserPow(browserprofile.Profile{}, value, p)
+	if err != nil {
+		t.Fatalf("parseBrowserPow() error = %v", err)
+	}
+	if got != value {
+		t.Fatalf("parseBrowserPow() = %q, want original envelope", got)
+	}
+	if prof.SecChUa != `"Chromium";v="130"` || prof.SecChUaPlatform != `"Linux"` || prof.SecChUaMobile != "?0" {
+		t.Fatalf("unexpected Chromium hints: %+v", prof)
+	}
+}
+
+func TestParseBrowserPowRejectsInvalidDifficulty(t *testing.T) {
 	for _, difficulty := range []int{-1, 0, sha256.Size*2 + 1} {
 		t.Run(strconv.Itoa(difficulty), func(t *testing.T) {
-			_, err := validateBrowserPow("v2.e30=", powParams{Prefix: "v2.", Difficulty: difficulty})
+			_, _, err := parseBrowserPow(browserprofile.Profile{}, "v2.e30=", powParams{Prefix: "v2.", Difficulty: difficulty})
 			if err == nil {
-				t.Fatalf("validateBrowserPow() error = nil for difficulty %d", difficulty)
+				t.Fatalf("parseBrowserPow() error = nil for difficulty %d", difficulty)
 			}
 		})
 	}
 }
 
-func TestValidateBrowserPowRejectsMismatchedEnvelope(t *testing.T) {
+func TestParseBrowserPowRejectsMismatchedEnvelope(t *testing.T) {
 	p := powParams{Input: "challenge-input", Difficulty: 2, Prefix: "v2."}
 	value := makeBrowserPowEnvelope(t, p)
 
@@ -186,8 +214,8 @@ func TestValidateBrowserPowRejectsMismatchedEnvelope(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := validateBrowserPow(tc.value, tc.params); err == nil {
-				t.Fatal("validateBrowserPow() error = nil, want rejection")
+			if _, _, err := parseBrowserPow(browserprofile.Profile{}, tc.value, tc.params); err == nil {
+				t.Fatal("parseBrowserPow() error = nil, want rejection")
 			}
 		})
 	}

@@ -62,7 +62,7 @@ func ParseClient(args []string, errOut io.Writer) (*Client, error) {
 	fs.StringVar(&r.ClientID, "client-id", r.ClientID, "уникальный ID клиента (автогенерация если не задан)")
 	fs.StringVar(&r.SubURL, "sub", r.SubURL, "URL подписки (sub.md) для получения списка серверов")
 	fs.BoolVar(&r.Routes, "routes", r.Routes, "автоматическое управление маршрутами к TURN-серверам; требует прав администратора")
-	kcp := registerKCPFlags(fs, r.KCP)
+	registerKCPFlags(fs, &r.KCP)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -81,7 +81,6 @@ func ParseClient(args []string, errOut io.Writer) (*Client, error) {
 		}
 		r.applyURI(u)
 	}
-	r.KCP = kcp.profile()
 
 	c, err := assemble(r)
 	if err != nil {
@@ -113,7 +112,8 @@ func ParseServer(args []string, errOut io.Writer) (*Server, error) {
 	obfTiming := fs.Duration("obf-timing", 0, "межпакетная задержка для RTP-мимикрии (напр. 10ms); 0=выкл")
 	debug := fs.Bool("debug", false, "подробные debug-логи")
 	clientsFile := fs.String("clients-file", "", "путь к файлу clients.json для авторизации по Client ID")
-	kcp := registerKCPFlags(fs, def.KCP.Profile)
+	kcpProfile := def.KCP.Profile
+	registerKCPFlags(fs, &kcpProfile)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -137,7 +137,7 @@ func ParseServer(args []string, errOut io.Writer) (*Server, error) {
 			Connect: *connect,
 		},
 		Log:         LogOpts{Debug: *debug},
-		KCP:         KCPOpts{Profile: kcp.profile()},
+		KCP:         KCPOpts{Profile: kcpProfile},
 		ClientsFile: *clientsFile,
 	}
 

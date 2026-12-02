@@ -2,6 +2,9 @@
     'use strict';
 
     const { local: LOCAL, upstream: UPSTREAM } = window.__ftpCaptcha ?? {};
+    const UPSTREAM_PROTO = (() => {
+        try { return new URL(UPSTREAM).protocol; } catch { return location.protocol; }
+    })();
     const PROXY = '/generic_proxy?proxy_url=';
     const RESULT = window.__ftpCaptcha?.resultPath;
     const POW_RESULT = window.__ftpCaptcha?.powPath;
@@ -17,8 +20,7 @@
         return PROXY + encodeURIComponent(abs);
     }
 
-    // In auto mode, use the actual browser's computed PoW envelope. This runs
-    // before VK's inline PoW script, so its final assignment is observable.
+    // В авто-режиме перехватываем PoW-конверт, посчитанный реальным браузером.
     if (window.__ftpCaptcha?.capturePow && POW_RESULT) {
         let powValue = window.captchaPowResult;
         const capturePow = (value) => {
@@ -33,7 +35,7 @@
                     method: 'POST',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                     body,
-                }).then(() => showDone()).catch(() => {});
+                }).then((res) => { if (res.ok) showDone(); }).catch(() => {});
             } catch {}
         };
         Object.defineProperty(window, 'captchaPowResult', {
@@ -42,13 +44,14 @@
             get: () => powValue,
             set: (value) => { powValue = value; capturePow(value); },
         });
+        if (powValue !== undefined) capturePow(powValue);
     }
 
     function rewriteUrl(url) {
         if (!url || typeof url !== 'string') return url;
         if (url.startsWith(LOCAL)) return url;
         if (url.startsWith(UPSTREAM)) return LOCAL + url.slice(UPSTREAM.length);
-        if (url.startsWith('//')) return proxyUrl(new URL(UPSTREAM).protocol + url);
+        if (url.startsWith('//')) return proxyUrl(UPSTREAM_PROTO + url);
         if (url.startsWith('http://') || url.startsWith('https://')) return proxyUrl(url);
         return url;
     }

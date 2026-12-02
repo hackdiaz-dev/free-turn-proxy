@@ -95,65 +95,8 @@ func NewClient(profile browserprofile.Profile, dialer net.Dialer, jar tlsclient.
 	return tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
 }
 
-// RoundTripper подаёт net/http-запросы (httputil.ReverseProxy) через клиент
-// персоны: иначе апстрим уходил бы с Go-отпечатком под браузерным User-Agent.
-func RoundTripper(client tlsclient.HttpClient, profile browserprofile.Profile) http.RoundTripper {
-	return &personaRoundTripper{client: client, profile: profile}
-}
-
-type personaRoundTripper struct {
-	client  tlsclient.HttpClient
-	profile browserprofile.Profile
-}
-
-func (rt *personaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	var body io.Reader
-	if req.Body != nil {
-		body = req.Body
-	}
-	out, err := fhttp.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-	out.Host = req.Host
-	for name, values := range req.Header {
-		// Сжатие ведёт tls-client: он же и разожмёт ответ.
-		if http.CanonicalHeaderKey(name) == "Accept-Encoding" {
-			continue
-		}
-		for _, v := range values {
-			out.Header.Add(name, v)
-		}
-	}
-	browserprofile.ApplyFhttp(out, rt.profile)
-
-	resp, err := rt.client.Do(out)
-	if err != nil {
-		return nil, err
-	}
-	header := make(http.Header, len(resp.Header))
-	for name, values := range resp.Header {
-		header[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
-	}
-	// По HTTP/2 fhttp разжимает тело, но заголовки сжатия не чистит (в отличие от
-	// HTTP/1.1-пути) - иначе потребитель режет тело по сжатой длине.
-	if resp.Uncompressed {
-		header.Del("Content-Encoding")
-		header.Del("Content-Length")
-	}
-	return &http.Response{
-		Status:        resp.Status,
-		StatusCode:    resp.StatusCode,
-		Proto:         resp.Proto,
-		ProtoMajor:    resp.ProtoMajor,
-		ProtoMinor:    resp.ProtoMinor,
-		Header:        header,
-		Body:          resp.Body,
-		ContentLength: resp.ContentLength,
-		Request:       req,
-	}, nil
-}
-
+// ProxyRoundTripper подаёт net/http-запросы (httputil.ReverseProxy) через TLS-клиент
+// персоны, сохраняя User-Agent живого браузера и задавая порядок заголовков Chrome.
 func ProxyRoundTripper(client tlsclient.HttpClient) http.RoundTripper {
 	return &proxyRoundTripper{client: client}
 }
@@ -172,7 +115,9 @@ func (rt *proxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 	out.Host = req.Host
+	out.ContentLength = req.ContentLength
 	for name, values := range req.Header {
+		// Сжатие ведёт tls-client: он же и разожмёт ответ.
 		if http.CanonicalHeaderKey(name) == "Accept-Encoding" {
 			continue
 		}
@@ -181,7 +126,6 @@ func (rt *proxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		}
 	}
 
-	// Важное отличие: задаём только порядок, не трогаем User-Agent
 	browserprofile.ApplyProxyFhttp(out)
 
 	resp, err := rt.client.Do(out)
@@ -192,9 +136,12 @@ func (rt *proxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	for name, values := range resp.Header {
 		header[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
 	}
+	contentLength := resp.ContentLength
+	// По HTTP/2 fhttp разжимает тело, но заголовки сжатия не чистит - сбрасываем длину.
 	if resp.Uncompressed {
 		header.Del("Content-Encoding")
 		header.Del("Content-Length")
+		contentLength = -1
 	}
 	return &http.Response{
 		Status:        resp.Status,
@@ -204,7 +151,8 @@ func (rt *proxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		ProtoMinor:    resp.ProtoMinor,
 		Header:        header,
 		Body:          resp.Body,
-		ContentLength: resp.ContentLength,
+		ContentLength: contentLength,
+		Uncompressed:  resp.Uncompressed,
 		Request:       req,
 	}, nil
 }

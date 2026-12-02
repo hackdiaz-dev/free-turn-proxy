@@ -12,6 +12,7 @@ import (
 	"github.com/samosvalishe/free-turn-proxy/internal/config"
 	"github.com/samosvalishe/free-turn-proxy/internal/logx"
 	"github.com/samosvalishe/free-turn-proxy/internal/provider/vk"
+	"github.com/samosvalishe/free-turn-proxy/internal/proxy/tcprelay"
 	"github.com/samosvalishe/free-turn-proxy/internal/proxy/udprelay"
 	"github.com/samosvalishe/free-turn-proxy/internal/session"
 	"github.com/samosvalishe/free-turn-proxy/internal/shutdown"
@@ -24,20 +25,7 @@ import (
 var version = "dev"
 
 func main() {
-	args := os.Args[1:]
-
-	// Резолв подписки до парсинга даёт обязательный peer для валидации.
-	if subURL := config.PeekSubURL(args); subURL != "" {
-		sub.SetLogger(logx.New(false))
-		s, ferr := sub.Fetch(context.Background(), subURL)
-		if ferr != nil {
-			log.Fatalf("failed to fetch subscription: %v", ferr)
-		}
-		if len(s.Nodes) == 0 || s.Nodes[0].URI == nil {
-			log.Fatalf("no nodes found in subscription")
-		}
-		args = append(args, s.Nodes[0].URI.String())
-	}
+	args := resolveSubArgs(os.Args[1:])
 
 	cfg, err := config.ParseClient(args, os.Stderr)
 	if err != nil {
@@ -90,11 +78,28 @@ func main() {
 	}
 
 	if err := sess.Run(ctx); err != nil {
-		if errors.Is(err, udprelay.ErrFatal) {
+		if errors.Is(err, udprelay.ErrFatal) || errors.Is(err, tcprelay.ErrFatal) {
 			logger.Errorf("fatal: %v", err)
 		} else {
 			logger.Errorf("%v", err)
 		}
 		os.Exit(1)
 	}
+}
+
+// resolveSubArgs подтягивает URI из подписки до парсинга флагов, чтобы валидация видела peer.
+func resolveSubArgs(args []string) []string {
+	subURL := config.PeekSubURL(args)
+	if subURL == "" {
+		return args
+	}
+	sub.SetLogger(logx.New(false))
+	s, err := sub.Fetch(context.Background(), subURL)
+	if err != nil {
+		log.Fatalf("failed to fetch subscription: %v", err)
+	}
+	if len(s.Nodes) == 0 || s.Nodes[0].URI == nil {
+		log.Fatalf("no nodes found in subscription")
+	}
+	return append(args, s.Nodes[0].URI.String())
 }

@@ -35,10 +35,17 @@ type powParams struct {
 type powResult struct {
 	Hash       string          `json:"hash"`
 	Nonce      int             `json:"nonce"`
-	Error      string          `json:"error"`
 	DurationMs int64           `json:"duration_ms"`
 	Telemetry  json.RawMessage `json:"telemetry"`
 	TelHash    string          `json:"tel_hash"`
+}
+
+type browserPowResult struct {
+	Hash      string          `json:"hash"`
+	Nonce     int             `json:"nonce"`
+	Error     string          `json:"error"`
+	Telemetry json.RawMessage `json:"telemetry"`
+	TelHash   string          `json:"tel_hash"`
 }
 
 func parsePowParams(html string) (powParams, error) {
@@ -85,77 +92,95 @@ func (s *captchaSession) powEnvelope(p powParams) (string, error) {
 	return p.Prefix + base64.StdEncoding.EncodeToString(envelope), nil
 }
 
-func validateBrowserPow(value string, p powParams) (string, error) {
+var errInvalidBrowserPow = errors.New("invalid browser pow")
+
+func parseBrowserPow(profile browserprofile.Profile, value string, p powParams) (string, browserprofile.Profile, error) {
 	if p.Difficulty <= 0 || p.Difficulty > sha256.Size*2 {
-		return "", fmt.Errorf("invalid browser pow difficulty %d", p.Difficulty)
+		return "", profile, fmt.Errorf("%w: difficulty %d", errInvalidBrowserPow, p.Difficulty)
 	}
-	if !strings.HasPrefix(value, p.Prefix) {
-		return "", errors.New("browser pow prefix does not match captcha page")
+	payload, ok := strings.CutPrefix(value, p.Prefix)
+	if !ok {
+		return "", profile, fmt.Errorf("%w: prefix does not match captcha page", errInvalidBrowserPow)
 	}
-	var result powResult
-	if err := json.Unmarshal([]byte(DecodePowEnvelope(value)), &result); err != nil {
-		return "", fmt.Errorf("decode browser pow: %w", err)
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return "", profile, fmt.Errorf("%w: base64 decode: %w", errInvalidBrowserPow, err)
+	}
+	var result browserPowResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return "", profile, fmt.Errorf("%w: decode json: %w", errInvalidBrowserPow, err)
 	}
 	if result.Error != "" {
-		return "", fmt.Errorf("browser pow failed: %s", result.Error)
+		return "", profile, fmt.Errorf("%w: browser failed: %s", errInvalidBrowserPow, result.Error)
 	}
 	if len(result.Hash) != 64 || result.Nonce < 0 || !strings.HasPrefix(result.Hash, strings.Repeat("0", p.Difficulty)) {
-		return "", errors.New("browser pow hash does not satisfy captcha difficulty")
+		return "", profile, fmt.Errorf("%w: hash does not satisfy difficulty", errInvalidBrowserPow)
 	}
 	sum := sha256.Sum256([]byte(p.Input + strconv.Itoa(result.Nonce)))
 	if hex.EncodeToString(sum[:]) != result.Hash {
-		return "", errors.New("browser pow does not match captcha page input")
+		return "", profile, fmt.Errorf("%w: does not match captcha page input", errInvalidBrowserPow)
 	}
 	var telemetryObject map[string]json.RawMessage
 	if len(result.Telemetry) == 0 || json.Unmarshal(result.Telemetry, &telemetryObject) != nil || telemetryObject == nil {
-		return "", errors.New("browser pow has no telemetry")
+		return "", profile, fmt.Errorf("%w: missing telemetry", errInvalidBrowserPow)
 	}
-	telHash, err := telemetryHash(result.Telemetry)
-	if err != nil {
-		return "", fmt.Errorf("browser pow telemetry: %w", err)
+	if result.TelHash != "" {
+		telHash, err := telemetryHash(result.Telemetry)
+		if err != nil {
+			return "", profile, fmt.Errorf("%w: telemetry: %w", errInvalidBrowserPow, err)
+		}
+		if result.TelHash != telHash {
+			return "", profile, fmt.Errorf("%w: telemetry hash mismatch", errInvalidBrowserPow)
+		}
 	}
-	if result.TelHash != "" && result.TelHash != telHash {
-		return "", errors.New("browser pow telemetry hash mismatch")
-	}
-	return value, nil
+	return value, applyBrowserPowUA(profile, telemetryObject["ua"]), nil
 }
 
-func profileFromBrowserPow(profile browserprofile.Profile, value string) browserprofile.Profile {
-	var envelope struct {
-		Telemetry struct {
-			UA struct {
-				Result struct {
-					UserAgent     string `json:"userAgent"`
-					UserAgentData *struct {
-						Brands   []browserprofile.Brand `json:"brands"`
-						Platform string                 `json:"platform"`
-						Mobile   bool                   `json:"mobile"`
-					} `json:"userAgentData"`
-				} `json:"result"`
-			} `json:"ua"`
-		} `json:"telemetry"`
-	}
-	if json.Unmarshal([]byte(DecodePowEnvelope(value)), &envelope) != nil {
+func applyBrowserPowUA(profile browserprofile.Profile, rawUA json.RawMessage) browserprofile.Profile {
+	if len(rawUA) == 0 {
 		return profile
 	}
-	ua := envelope.Telemetry.UA.Result
+	var probe struct {
+		Result struct {
+			UserAgent     string `json:"userAgent"`
+			UserAgentData *struct {
+				Brands   []browserprofile.Brand `json:"brands"`
+				Platform string                 `json:"platform"`
+				Mobile   bool                   `json:"mobile"`
+			} `json:"userAgentData"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(rawUA, &probe) != nil {
+		return profile
+	}
+	ua := probe.Result
 	if ua.UserAgent != "" {
 		profile.UserAgent = ua.UserAgent
 	}
-	if data := ua.UserAgentData; data != nil {
-		if len(data.Brands) > 0 {
-			brands := make([]string, 0, len(data.Brands))
-			for _, brand := range data.Brands {
-				brands = append(brands, fmt.Sprintf("%q;v=%q", brand.Brand, brand.Version))
-			}
-			profile.SecChUa = strings.Join(brands, ", ")
+	data := ua.UserAgentData
+	if data == nil {
+		// Не-Chromium браузеры (Firefox/Safari) не шлют Client Hints: Chrome-заголовки выдали бы подмену.
+		profile.SecChUa = ""
+		profile.SecChUaPlatform = ""
+		profile.SecChUaMobile = ""
+		return profile
+	}
+	if len(data.Brands) > 0 {
+		brands := make([]string, 0, len(data.Brands))
+		for _, brand := range data.Brands {
+			brands = append(brands, fmt.Sprintf("%q;v=%q", brand.Brand, brand.Version))
 		}
+		profile.SecChUa = strings.Join(brands, ", ")
+	}
+	if data.Platform != "" {
 		profile.SecChUaPlatform = fmt.Sprintf("%q", data.Platform)
-		if data.Mobile {
-			profile.SecChUaMobile = "?1"
-		} else {
-			profile.SecChUaMobile = "?0"
-		}
+	} else {
+		profile.SecChUaPlatform = ""
+	}
+	if data.Mobile {
+		profile.SecChUaMobile = "?1"
+	} else {
+		profile.SecChUaMobile = "?0"
 	}
 	return profile
 }
