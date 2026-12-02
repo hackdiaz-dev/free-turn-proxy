@@ -10,13 +10,13 @@ import (
 )
 
 const (
-	MaxLanes          = 256
-	SetupTimeout      = 10 * time.Second
-	frameHeaderLen    = 13
-	maxChunk          = 16 * 1024
-	pendingCap        = 256
-	frameData    byte = 1
-	frameFIN     byte = 2
+	MaxLanes            = 256
+	SetupTimeout        = 10 * time.Second
+	frameHeaderLen      = 13
+	maxChunk            = 16 * 1024
+	pendingCap          = 256
+	frameData      byte = 1
+	frameFIN       byte = 2
 )
 
 var ErrProtocol = errors.New("bond: invalid protocol")
