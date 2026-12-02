@@ -12,11 +12,13 @@ const (
 	ModeNone Mode = "none"
 	ModeWG   Mode = "wg"
 	ModeAWG  Mode = "awg"
+	// ModeHysteria - туннель Hysteria2: Config содержит JSON с настройками сервера.
+	ModeHysteria Mode = "hysteria"
 )
 
 func (m Mode) Valid() bool {
 	switch m {
-	case ModeNone, ModeWG, ModeAWG:
+	case ModeNone, ModeWG, ModeAWG, ModeHysteria:
 		return true
 	default:
 		return false

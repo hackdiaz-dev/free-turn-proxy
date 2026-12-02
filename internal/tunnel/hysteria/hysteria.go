@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 
 	"github.com/apernet/hysteria/core/v2/client"
@@ -111,6 +112,25 @@ func (b *Backend) Up(cfg Config, ep stack.LinkEndpoint) error {
 	b.closed = make(chan struct{})
 	b.deps.Log.Infof("tunnel: hysteria up, server %s", cfg.Server)
 	return nil
+}
+
+// UpFD поднимает туннель поверх дескриптора TUN. Владение fd переходит к бэкенду
+// при любом исходе, как у awg.Backend.Up.
+func (b *Backend) UpFD(cfg Config, fd, mtu int) error {
+	ep, err := newFDEndpoint(fd, mtu)
+	if err != nil {
+		closeFD(fd)
+		return err
+	}
+	if err := b.Up(cfg, ep); err != nil {
+		ep.Close()
+		return err
+	}
+	return nil
+}
+
+func closeFD(fd int) {
+	_ = os.NewFile(uintptr(fd), "tun").Close()
 }
 
 // Down закрывает стек, клиент и endpoint. Повторный вызов безопасен.

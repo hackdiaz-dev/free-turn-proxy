@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"github.com/samosvalishe/free-turn-proxy/internal/tunnel"
 	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/awg"
 	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/bind"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/hysteria"
 	"github.com/samosvalishe/free-turn-proxy/internal/tunnel/wgconf"
 )
 
@@ -107,6 +109,9 @@ type tunnelParts struct {
 
 // buildTunnel собирает userspace WireGuard туннель через in-memory пайп к сессии релея.
 func buildTunnel(cfg *config.Client, logger logx.Logger) (*tunnelParts, *tunnel.Config, error) {
+	if cfg.Tunnel.Mode == tunnel.ModeHysteria {
+		return buildHysteriaTunnel(cfg, logger)
+	}
 	tunCfg, err := wgconf.Parse(cfg.Tunnel.Config)
 	if err != nil {
 		return nil, nil, err
@@ -131,6 +136,66 @@ func buildTunnel(cfg *config.Client, logger logx.Logger) (*tunnelParts, *tunnel.
 	}
 	parts.backend = awg.New(awg.Deps{Bind: parts.bind, Log: logger})
 	return parts, tunCfg, nil
+}
+
+// hysteriaSettings - настройки Hysteria2, которые хранятся JSON-ом в Tunnel.Config.
+type hysteriaSettings struct {
+	Server     string `json:"server"`
+	Password   string `json:"password"`
+	ServerName string `json:"serverName,omitempty"`
+	Insecure   bool   `json:"insecure,omitempty"`
+}
+
+func parseHysteriaSettings(raw string) (hysteria.Config, error) {
+	var st hysteriaSettings
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return hysteria.Config{}, fmt.Errorf("parse hysteria settings: %w", err)
+	}
+	return hysteria.Config{
+		Server:     st.Server,
+		Password:   st.Password,
+		ServerName: st.ServerName,
+		Insecure:   st.Insecure,
+	}, nil
+}
+
+// buildHysteriaTunnel собирает туннель Hysteria2: клиент ходит через тот же пайп к релею, что и WG.
+func buildHysteriaTunnel(cfg *config.Client, logger logx.Logger) (*tunnelParts, *tunnel.Config, error) {
+	hyCfg, err := parseHysteriaSettings(cfg.Tunnel.Config)
+	if err != nil {
+		return nil, nil, err
+	}
+	mtu := cfg.Tunnel.MTU
+	if mtu <= 0 {
+		mtu = tunnel.DefaultMTU
+	}
+	deviceSide, relaySide := netconn.PacketPipe(mtu+tunnelPipeHeadroom, 0)
+	parts := &tunnelParts{
+		deviceSide: deviceSide,
+		relaySide:  relaySide,
+		backend: &hysteriaBackend{
+			Backend: hysteria.New(hysteria.Deps{Factory: pipeFactory{pc: deviceSide}, Log: logger}),
+			cfg:     hyCfg,
+			mtu:     mtu,
+		},
+	}
+	return parts, &tunnel.Config{MTU: mtu}, nil
+}
+
+// pipeFactory отдаёт клиенту Hysteria2 пайп к релею вместо сокета.
+type pipeFactory struct{ pc net.PacketConn }
+
+func (f pipeFactory) New(net.Addr) (net.PacketConn, error) { return f.pc, nil }
+
+// hysteriaBackend приводит Hysteria2 к интерфейсу tunnel.Backend.
+type hysteriaBackend struct {
+	*hysteria.Backend
+	cfg hysteria.Config
+	mtu int
+}
+
+func (h *hysteriaBackend) Up(_ *tunnel.Config, tunFD int) error {
+	return h.UpFD(h.cfg, tunFD, h.mtu)
 }
 
 // tunnelPipeHeadroom - запас MTU под оверхед заголовков WireGuard и junk-префиксы AmneziaWG.
