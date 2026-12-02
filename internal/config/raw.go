@@ -33,10 +33,8 @@ type raw struct {
 	ObfTiming  time.Duration
 	GenObfKey  bool
 
-	ManualCaptcha   bool
-	AutoCaptcha     bool
-	AdvancedCaptcha bool
-	Platform        string
+	VKCookiesFile string
+	Platform      string
 
 	DNSMode    string
 	DNSServers string
@@ -92,7 +90,6 @@ func (r *raw) applyURI(u *uri.Config) {
 	override(&r.Listen, u.Listen)
 	override(&r.DNSMode, u.DNSMode)
 	override(&r.DNSServers, u.DNSServers)
-	r.ManualCaptcha = r.ManualCaptcha || u.ManualCaptcha
 	if u.WGConf != "" {
 		r.TunnelMode = "awg"
 		r.TunnelConfig = u.WGConf
@@ -153,12 +150,10 @@ func assemble(r raw) (*Client, error) {
 		},
 		Provider: ProviderOpts{Name: r.Provider},
 		VK: VKOpts{
-			Links:           normalizeVKLinks(r.Links, r.Link),
-			StreamsPerCred:  r.StreamsPerCred,
-			ManualCaptcha:   r.ManualCaptcha,
-			AutoCaptcha:     r.AutoCaptcha,
-			AdvancedCaptcha: r.AdvancedCaptcha,
-			Platform:        platform,
+			Links:          normalizeVKLinks(r.Links, r.Link),
+			StreamsPerCred: r.StreamsPerCred,
+			CookiesFile:    strings.TrimSpace(r.VKCookiesFile),
+			Platform:       platform,
 		},
 		DNS: DNSOpts{Mode: r.DNSMode},
 		Log: LogOpts{Debug: r.Debug},

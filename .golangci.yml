@@ -71,7 +71,7 @@ linters:
     rules:
       - linters:
           - errcheck
-        source: "doRequest|packetPool\\.Get"
+        source: "packetPool\\.Get"
       - linters:
           - gocritic
         path: "^cmd/"
@@ -81,10 +81,6 @@ linters:
           - funlen
           - nestif
         path: "_test\\.go$"
-      - linters:
-          - cyclop
-          - nestif
-        path: "internal/provider/vk/internal/(captcha|vkauth)/"
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0

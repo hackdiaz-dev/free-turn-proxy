@@ -57,15 +57,11 @@ const (
 )
 
 type VKOpts struct {
-	Links           []string
-	StreamsPerCred  int
-	ManualCaptcha   bool
-	AutoCaptcha     bool
-	AdvancedCaptcha bool
-	Platform        Platform
+	Links          []string
+	StreamsPerCred int
+	CookiesFile    string
+	Platform       Platform
 }
-
-func (o VKOpts) ManualOnly() bool { return o.ManualCaptcha || !o.AutoCaptcha }
 
 type ProviderOpts struct {
 	Name string
