@@ -31,9 +31,9 @@ const (
 	PhaseIdle       Phase = "idle"
 	PhaseConnecting Phase = "connecting"
 	PhaseConnected  Phase = "connected"
-	// PhaseCaptcha - ожидание ручного ввода captcha пользователем.
-	PhaseCaptcha Phase = "captcha"
-	PhaseError   Phase = "error"
+	// PhaseAuthRequired - ожидание входа в учётную запись VK пользователем.
+	PhaseAuthRequired Phase = "auth_required"
+	PhaseError        Phase = "error"
 )
 
 var (
@@ -90,11 +90,10 @@ func (o Options) withDefaults() Options {
 }
 
 type Deps struct {
-	Logger        logx.Logger
-	Observer      Observer
-	Solver        vk.ManualSolverFunc
-	PowCapture    vk.PowCaptureFunc
-	CaptchaActive func() bool
+	Logger      logx.Logger
+	Observer    Observer
+	VKAccount   *vk.Account
+	AuthPending func() bool
 	// LocalPipe подменяет локальный UDP-сокет прямым каналом в памяти.
 	LocalPipe net.PacketConn
 	Options   Options
@@ -205,9 +204,12 @@ func (s *Session) Run(ctx context.Context) (err error) {
 		return fmt.Errorf("resolve peer addr: %w", err)
 	}
 
-	auth, dial, err := s.link(appDialer, peer)
+	auth, dial, closeAcc, err := s.link(appDialer, peer)
 	if err != nil {
 		return fmt.Errorf("provider init: %w", err)
+	}
+	if closeAcc != nil {
+		defer closeAcc()
 	}
 	if s.cfg.Obf.Enabled() {
 		log.Infof("OBF profile=%s: peer server must use matching -obf-profile and -obf-key", s.cfg.Obf.Profile)
@@ -288,8 +290,7 @@ func (s *Session) relayLoop(ctx context.Context, attempt func(context.Context) e
 }
 
 // Wake сообщает о подозрении на сон или смену сети. Рецикл не мгновенный: сначала
-// watchWake проверяет, молчит ли канал - пересоздание живых аллокаций стоит похода в VK
-// за реквизитами и решения капчи.
+// watchWake проверяет, молчит ли канал - пересоздание живых аллокаций стоит нового похода в VK.
 func (s *Session) Wake() {
 	select {
 	case s.wakeCh <- struct{}{}:
@@ -323,7 +324,7 @@ func (s *Session) watchWake(ctx context.Context) {
 
 func (s *Session) wakeNeedsRecycle(ctx context.Context) bool {
 	log := s.deps.Logger
-	// Подключение ещё идёт: рецикл отменил бы перебор реквизитов и решение капчи.
+	// Подключение ещё идёт: рецикл прервал бы получение реквизитов и авторизацию.
 	if s.connected.Load() == 0 {
 		log.Warnf("wake: сессия ещё поднимается - рецикл пропущен")
 		return false
@@ -348,8 +349,8 @@ func (s *Session) wakeNeedsRecycle(ctx context.Context) bool {
 		log.Warnf("wake: канал жив (+%d B за %s) - рецикл не нужен", after-before, s.opts.WakeProbeWindow)
 		return false
 	}
-	if s.connected.Load() == 0 || s.captchaActive() {
-		log.Warnf("wake: сессия уже переподключается или ждёт капчу - рецикл пропущен")
+	if s.connected.Load() == 0 || s.authActive() {
+		log.Warnf("wake: сессия уже переподключается или ждёт авторизацию - рецикл пропущен")
 		return false
 	}
 	log.Warnf("wake: тишина %s - рецикл TURN-аллокаций", s.opts.WakeProbeWindow)
@@ -409,8 +410,11 @@ func (s *Session) publish(next *statusInfo, force bool) {
 	}
 }
 
-func (s *Session) captchaActive() bool {
-	return s.deps.CaptchaActive != nil && s.deps.CaptchaActive()
+func (s *Session) authActive() bool {
+	if s.deps.AuthPending != nil && s.deps.AuthPending() {
+		return true
+	}
+	return s.deps.VKAccount != nil && s.deps.VKAccount.AuthPending()
 }
 
 // watch публикует стадию подключения и следит за ConnectTimeout.
@@ -431,9 +435,9 @@ func (s *Session) watch(ctx context.Context, cancel context.CancelFunc) error {
 				everConnected = true
 			}
 
-			if s.captchaActive() {
+			if s.authActive() {
 				deadline = time.Now().Add(s.opts.ConnectTimeout)
-				s.setStatus(PhaseCaptcha, n, "")
+				s.setStatus(PhaseAuthRequired, n, "")
 				continue
 			}
 

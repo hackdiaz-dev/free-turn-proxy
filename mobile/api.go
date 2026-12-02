@@ -28,8 +28,8 @@ const (
 	StateConnecting = "connecting"
 	StateConnected  = "connected"
 	StateError      = "error"
-	// Пользователь решает капчу вручную (watchdog не считает это зависанием).
-	StateCaptcha = "captcha"
+	// Ожидание входа пользователя в учётную запись VK (watchdog не считает зависанием).
+	StateAuthRequired = "auth_required"
 )
 
 const (
@@ -48,11 +48,12 @@ var version = "dev"
 func Version() string { return version }
 
 type live struct {
-	sess   *session.Session
-	cancel context.CancelFunc
-	done   chan struct{}
-	total  int
-	tunnel *tunnelParts
+	sess      *session.Session
+	vkAccount *vk.Account
+	cancel    context.CancelFunc
+	done      chan struct{}
+	total     int
+	tunnel    *tunnelParts
 
 	rateMu sync.Mutex
 	prevTx int64
@@ -73,6 +74,11 @@ var (
 	current   atomic.Pointer[live]
 	finishing atomic.Pointer[live] // сессия, завершающаяся самостоятельно, до освобождения туннеля
 	lastStop  atomic.Pointer[final]
+
+	vkSessionMu   sync.Mutex
+	vkSession     vk.SessionData
+	vkSessionGen  uint64
+	activeAccount *vk.Account
 )
 
 type Snapshot struct {
@@ -119,6 +125,123 @@ func clampToInt64(u uint64) int64 {
 
 // SetStateDir задаёт каталог состояния. На Android обязателен: app-uid не может писать в стандартные пути.
 func SetStateDir(path string) { statedir.SetDir(path) }
+
+// SetVKSession сохраняет куки и User-Agent учётной записи VK и сразу передаёт их
+// в запущенную сессию, если она ожидает авторизацию.
+func SetVKSession(cookies, userAgent string) error {
+	parsed, err := vk.ParseSessionInput(cookies)
+	if err != nil {
+		return err
+	}
+	if ua := strings.TrimSpace(userAgent); ua != "" && !strings.ContainsAny(ua, "\r\n") {
+		parsed.UserAgent = ua
+	}
+
+	vkSessionMu.Lock()
+	vkSession = parsed
+	vkSessionGen++
+	acc := activeAccount
+	vkSessionMu.Unlock()
+
+	if acc != nil {
+		return acc.SetSession(parsed.Cookies, parsed.UserAgent)
+	}
+	if !vk.SaveSession(vk.DefaultSessionPaths(), parsed) {
+		coreLog().Warnf("[VK Auth] Failed to persist VK session to state dir")
+	}
+	return nil
+}
+
+// CancelVKAuth прерывает ожидание входа в VK, если пользователь закрыл WebView.
+func CancelVKAuth() {
+	if l := current.Load(); l != nil && l.vkAccount != nil {
+		l.vkAccount.CancelAuth()
+	}
+}
+
+// ClearVKSession очищает сохранённую веб-сессию VK в памяти и на диске.
+func ClearVKSession() error {
+	vkSessionMu.Lock()
+	vkSession = vk.SessionData{}
+	vkSessionGen++
+	acc := activeAccount
+	vkSessionMu.Unlock()
+
+	if acc != nil {
+		return acc.ClearSession()
+	}
+	return vk.ClearSession(vk.DefaultSessionPaths())
+}
+
+// HasVKSession сообщает, доступна ли сохранённая сессия VK.
+func HasVKSession() bool {
+	return GetVKCookies() != ""
+}
+
+// GetVKCookies возвращает текущие куки VK (включая ротированные через Set-Cookie).
+func GetVKCookies() string {
+	vkSessionMu.Lock()
+	acc := activeAccount
+	cached := vkSession.Cookies
+	vkSessionMu.Unlock()
+
+	if acc != nil {
+		return acc.Cookies()
+	}
+	if cached != "" {
+		return cached
+	}
+	if s, ok := vk.LoadSession(vk.DefaultSessionPaths()); ok {
+		return s.Cookies
+	}
+	return ""
+}
+
+func loadMobileVKSession() (vk.SessionData, uint64) {
+	vkSessionMu.Lock()
+	s, gen := vkSession, vkSessionGen
+	vkSessionMu.Unlock()
+	if s.Cookies != "" {
+		return s, gen
+	}
+	if loaded, ok := vk.LoadSession(vk.DefaultSessionPaths()); ok {
+		vkSessionMu.Lock()
+		if vkSession.Cookies == "" {
+			vkSession = loaded
+		}
+		s, gen = vkSession, vkSessionGen
+		vkSessionMu.Unlock()
+		return s, gen
+	}
+	return vk.SessionData{}, gen
+}
+
+func registerActiveVKAccount(acc *vk.Account, initGen uint64) {
+	if acc == nil {
+		return
+	}
+	vkSessionMu.Lock()
+	if vkSessionGen != initGen {
+		if vkSession.Cookies != "" {
+			_ = acc.SetSession(vkSession.Cookies, vkSession.UserAgent)
+		} else {
+			_ = acc.ClearSession()
+		}
+	}
+	activeAccount = acc
+	vkSessionMu.Unlock()
+}
+
+func clearActiveVKAccount(acc *vk.Account) {
+	if acc == nil {
+		return
+	}
+	vkSessionMu.Lock()
+	if activeAccount == acc {
+		activeAccount = nil
+	}
+	vkSessionMu.Unlock()
+}
 
 func DefaultConfigJSON() string { return config.DefaultClientJSON() }
 
@@ -216,6 +339,7 @@ func stopLocked() {
 	finishing.CompareAndSwap(l, nil)
 	l.cancel()
 	waitDone(l.done, stopTimeout)
+	clearActiveVKAccount(l.vkAccount)
 	closeTunnel(l.tunnel)
 	lastStop.Store(&final{state: StateIdle})
 }
@@ -261,9 +385,6 @@ func parseStartConfig(raw []byte, withTunnel bool) (*config.Client, error) {
 	if cfg.ClientID == "" {
 		return nil, errors.New("clientId is required")
 	}
-	if cfg.VK.ManualOnly() && currentSink() == nil {
-		return nil, errors.New("manual captcha requires event sink")
-	}
 	if cfg.Tunnel.Enabled() && !withTunnel {
 		return nil, fmt.Errorf("%w (mode=%s)", ErrTunnelRequiresStartTunnel, cfg.Tunnel.Mode)
 	}
@@ -276,26 +397,46 @@ func parseStartConfig(raw []byte, withTunnel bool) (*config.Client, error) {
 	return cfg, nil
 }
 
-func makeCaptchaHandlers(logger *sinkLogger, captchaActive *atomic.Bool) (vk.ManualSolverFunc, vk.PowCaptureFunc) {
-	if currentSink() == nil {
-		return nil, nil
+func buildMobileVKAccount(cfg *config.Client, logger *sinkLogger) (*vk.Account, uint64) {
+	if cfg.Provider.Name != config.ProviderVK {
+		return nil, 0
 	}
-	showManual := func(url string) {
-		captchaActive.Store(true)
-		logger.Debugf("[Captcha] manual interaction required; showing verification page")
-		emitCaptcha(url, true)
-	}
-	showAuto := func(url string) {
-		captchaActive.Store(true)
-		logger.Debugf("[Captcha] automatic check started; loading verification page without opening a dialog")
-		emitCaptcha(url, false)
-	}
-	hide := func() {
-		captchaActive.Store(false)
-		logger.Debugf("[Captcha] verification page closed")
-		emitCaptcha("", false)
-	}
-	return vk.ProxyManualSolver(showManual, hide), vk.ProxyPowCapture(showAuto, hide)
+	initial, initGen := loadMobileVKSession()
+	var acc *vk.Account
+	acc = vk.NewAccount(vk.AccountConfig{
+		Platform:        string(cfg.VK.Platform),
+		FingerprintSeed: cfg.ClientID,
+		StatePaths:      vk.DefaultSessionPaths(),
+		Initial:         initial,
+		WaitForAuth:     currentSink() != nil,
+		OnAuthRequired: func() {
+			logger.Infof("[VK Auth] account sign-in required; requesting WebView login")
+			emitVKAuthRequired()
+		},
+		OnSessionInvalidated: func() {
+			vkSessionMu.Lock()
+			if activeAccount == acc {
+				vkSession = vk.SessionData{}
+			}
+			vkSessionMu.Unlock()
+		},
+		OnCookiesUpdated: func(cookies string) {
+			var emit string
+			vkSessionMu.Lock()
+			if activeAccount == acc {
+				if cur := acc.Cookies(); cur == cookies {
+					vkSession.Cookies = cur
+					emit = cur
+				}
+			}
+			vkSessionMu.Unlock()
+			if emit != "" {
+				emitVKCookiesUpdated(emit)
+			}
+		},
+		Log: logger,
+	})
+	return acc, initGen
 }
 
 func startLocked(configJSON string, tunFD int, withTunnel bool) error {
@@ -323,15 +464,12 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error {
 		}
 	}
 
-	var captchaActive atomic.Bool
-	solver, powCapture := makeCaptchaHandlers(logger, &captchaActive)
+	vkAccount, initGen := buildMobileVKAccount(cfg, logger)
 
 	deps := session.Deps{
-		Logger:        logger,
-		Observer:      observer{},
-		Solver:        solver,
-		PowCapture:    powCapture,
-		CaptchaActive: captchaActive.Load,
+		Logger:    logger,
+		Observer:  observer{},
+		VKAccount: vkAccount,
 		Options: session.Options{
 			// Сеть и квота TURN восстанавливаются дольше 15 с; остановку решает пользователь.
 			Traffic: true,
@@ -357,12 +495,14 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &live{
-		sess:   sess,
-		cancel: cancel,
-		done:   make(chan struct{}),
-		total:  sess.Snapshot().Total,
-		tunnel: parts,
+		sess:      sess,
+		vkAccount: vkAccount,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		total:     sess.Snapshot().Total,
+		tunnel:    parts,
 	}
+	registerActiveVKAccount(vkAccount, initGen)
 	current.Store(l)
 	finishing.Store(nil)
 	lastStop.Store(nil)
@@ -371,6 +511,7 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error {
 		defer close(l.done)
 		runErr := safego.Call(logger, func() error { return sess.Run(ctx) })
 		cancel()
+		clearActiveVKAccount(l.vkAccount)
 
 		// Публикация до CAS для синхронизации с параллельным Stop/Start.
 		finishing.Store(l)

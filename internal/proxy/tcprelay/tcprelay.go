@@ -94,7 +94,7 @@ func Run(ctx context.Context, deps *Deps, params *Params, peer *net.UDPAddr, lis
 	defer cancel()
 
 	// Порт поднимается до первой сессии: иначе Xray получал бы connection refused всё
-	// время перебора реквизитов и решения капчи и успевал пометить outbound мёртвым.
+	// время получения реквизитов и авторизации и успевал пометить outbound мёртвым.
 	listener, err := listen(runCtx, listenAddr, log)
 	if err != nil {
 		return err
@@ -320,7 +320,7 @@ func maintainSession(ctx context.Context, deps *Deps, params *Params, peer *net.
 }
 
 // retryDelay: пауза провайдера важнее собственной - ретрай в её середине только продлевает
-// локаут и жжёт персону. Джиттер разводит одновременный отказ всех сессий пула.
+// локаут. Джиттер разводит одновременный отказ всех сессий пула.
 func retryDelay(auth AuthHandler, err error) time.Duration {
 	if errors.Is(err, turndial.ErrAllocQuota) {
 		return turndial.QuotaBackoff()

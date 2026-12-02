@@ -74,6 +74,17 @@ func WriteFirst(paths []string, data []byte) bool {
 	return false
 }
 
+// RemoveAll удаляет файл по всем существующим путям из paths.
+func RemoveAll(paths []string) error {
+	var firstErr error
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // writeAtomic атомарно перезаписывает файл через уникальный временный файл (O_EXCL, 0600).
 func writeAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
