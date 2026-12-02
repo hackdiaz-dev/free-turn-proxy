@@ -1,0 +1,232 @@
+// Package hysteria поднимает туннель поверх Hysteria2. IP-пакеты из link-endpoint
+// (TUN) разворачиваются gVisor-стеком в TCP- и UDP-потоки, которые уходят через
+// клиент Hysteria2. Транспорт до сервера подставляет вызывающий код (TURN-релей).
+package hysteria
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+
+	"github.com/apernet/hysteria/core/v2/client"
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
+	"github.com/sagernet/gvisor/pkg/tcpip/header"
+	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv4"
+	"github.com/sagernet/gvisor/pkg/tcpip/network/ipv6"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/icmp"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/udp"
+	"github.com/sagernet/gvisor/pkg/waiter"
+
+	"github.com/samosvalishe/free-turn-proxy/internal/logx"
+	"github.com/samosvalishe/free-turn-proxy/internal/tunnel"
+)
+
+const nicID tcpip.NICID = 1
+
+// Config задаёт подключение к серверу Hysteria2.
+type Config struct {
+	Server     string // host:port сервера
+	Password   string
+	ServerName string // SNI; пусто - берётся хост из Server
+	Insecure   bool   // пропустить проверку сертификата
+}
+
+// Deps - зависимости бэкенда.
+type Deps struct {
+	// Factory отдаёт транспорт до сервера (в приложении - PacketConn TURN-релея).
+	Factory client.ConnFactory
+	Log     logx.Logger
+}
+
+// Backend - туннель Hysteria2. Не потокобезопасен для параллельного Up.
+type Backend struct {
+	deps Deps
+
+	mu     sync.Mutex
+	cli    client.Client
+	stk    *stack.Stack
+	ep     stack.LinkEndpoint
+	closed chan struct{}
+
+	// rewrite переписывает адрес назначения перед открытием потока; в тестах
+	// подменяет виртуальный адрес на эхо-сервер. В приложении не задаётся.
+	rewrite func(dst string) string
+}
+
+func New(deps Deps) *Backend {
+	deps.Log = logx.OrNop(deps.Log)
+	return &Backend{deps: deps}
+}
+
+// Up поднимает клиент Hysteria2 и стек, который обслуживает пакеты из ep.
+func (b *Backend) Up(cfg Config, ep stack.LinkEndpoint) error {
+	if cfg.Server == "" || cfg.Password == "" {
+		return errors.New("hysteria: server and password are required")
+	}
+	if b.deps.Factory == nil {
+		return errors.New("hysteria: transport factory is nil")
+	}
+	serverAddr, err := net.ResolveUDPAddr("udp", cfg.Server)
+	if err != nil {
+		return fmt.Errorf("hysteria: server address: %w", err)
+	}
+	serverName := cfg.ServerName
+	if serverName == "" {
+		if host, _, err := net.SplitHostPort(cfg.Server); err == nil {
+			serverName = host
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cli != nil {
+		return errors.New("hysteria: tunnel is already up")
+	}
+
+	cli, _, err := client.NewClient(&client.Config{
+		ConnFactory: b.deps.Factory,
+		ServerAddr:  serverAddr,
+		Auth:        cfg.Password,
+		TLSConfig:   client.TLSConfig{ServerName: serverName, InsecureSkipVerify: cfg.Insecure},
+	})
+	if err != nil {
+		return fmt.Errorf("hysteria: connect: %w", err)
+	}
+
+	stk, err := newStack(ep)
+	if err != nil {
+		cli.Close()
+		return err
+	}
+	b.attach(stk, cli)
+
+	b.cli = cli
+	b.stk = stk
+	b.ep = ep
+	b.closed = make(chan struct{})
+	b.deps.Log.Infof("tunnel: hysteria up, server %s", cfg.Server)
+	return nil
+}
+
+// Down закрывает стек, клиент и endpoint. Повторный вызов безопасен.
+func (b *Backend) Down() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cli == nil {
+		return nil
+	}
+	close(b.closed)
+	b.stk.Destroy()
+	b.ep.Close()
+	b.cli.Close()
+	b.cli, b.stk, b.ep = nil, nil, nil
+	b.deps.Log.Infof("tunnel: hysteria down")
+	return nil
+}
+
+// Stats пока не считает трафик: счётчики появятся вместе с учётом потоков.
+func (b *Backend) Stats() (tunnel.Stats, error) {
+	return tunnel.Stats{}, nil
+}
+
+func newStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{
+			tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6,
+		},
+	})
+	if err := s.CreateNICWithOptions(nicID, ep, stack.NICOptions{}); err != nil {
+		return nil, fmt.Errorf("hysteria: create nic: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		{Destination: header.IPv6EmptySubnet, NIC: nicID},
+	})
+	if err := s.SetSpoofing(nicID, true); err != nil {
+		return nil, fmt.Errorf("hysteria: spoofing: %v", err)
+	}
+	if err := s.SetPromiscuousMode(nicID, true); err != nil {
+		return nil, fmt.Errorf("hysteria: promiscuous: %v", err)
+	}
+	return s, nil
+}
+
+func (b *Backend) target(id stack.TransportEndpointID) string {
+	dst := net.JoinHostPort(id.LocalAddress.String(), fmt.Sprint(id.LocalPort))
+	if b.rewrite != nil {
+		return b.rewrite(dst)
+	}
+	return dst
+}
+
+// attach ставит форвардеры TCP и UDP: каждый поток открывается в Hysteria2.
+func (b *Backend) attach(s *stack.Stack, cli client.Client) {
+	tcpFwd := tcp.NewForwarder(s, 0, 1024, func(r *tcp.ForwarderRequest) {
+		id := r.ID()
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			r.Complete(true)
+			return
+		}
+		r.Complete(false)
+		inConn := gonet.NewTCPConn(&wq, ep)
+		out, errDial := cli.TCP(b.target(id))
+		if errDial != nil {
+			inConn.Close()
+			return
+		}
+		go func() { io.Copy(out, inConn); out.Close() }()
+		go func() { io.Copy(inConn, out); inConn.Close() }()
+	})
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
+
+	udpFwd := udp.NewForwarder(s, func(r *udp.ForwarderRequest) bool {
+		id := r.ID()
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			return true
+		}
+		inConn := gonet.NewUDPConn(&wq, ep)
+		out, errDial := cli.UDP()
+		if errDial != nil {
+			inConn.Close()
+			return true
+		}
+		dst := b.target(id)
+		go func() {
+			defer inConn.Close()
+			buf := make([]byte, 65535)
+			for {
+				n, _, err := inConn.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if out.Send(buf[:n], dst) != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer out.Close()
+			for {
+				data, _, err := out.Receive()
+				if err != nil {
+					return
+				}
+				if _, err := inConn.Write(data); err != nil {
+					return
+				}
+			}
+		}()
+		return true
+	})
+	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
+}
