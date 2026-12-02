@@ -9,7 +9,7 @@ import (
 	"time"
 
 	tlsclient "github.com/bogdanfinn/tls-client"
-	"github.com/pion/stun/v3"
+	"github.com/pion/stun/v4"
 )
 
 // newTestClient builds a Client with a zero-interval throttle and the supplied
@@ -62,10 +62,11 @@ func TestIsAuthErrorTurnCode(t *testing.T) {
 		stun.CodeForbidden:            false,
 	}
 	for code, want := range codes {
-		err := fmt.Errorf("TURN allocate: %w", &stun.TurnError{
+		var turnErr error = &stun.TurnError{
 			StunMessageType: stun.NewType(stun.MethodAllocate, stun.ClassErrorResponse),
 			ErrorCodeAttr:   stun.ErrorCodeAttribute{Code: code, Reason: []byte("reason")},
-		})
+		}
+		err := fmt.Errorf("TURN allocate: %w", turnErr)
 		if got := IsAuthError(err); got != want {
 			t.Errorf("IsAuthError(code %d) = %v, want %v", code, got, want)
 		}

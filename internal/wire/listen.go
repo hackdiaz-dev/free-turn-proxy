@@ -5,7 +5,7 @@ import (
 	"net"
 
 	dtlsnet "github.com/pion/dtls/v3/pkg/net"
-	pionudp "github.com/pion/transport/v4/udp"
+	pionudp "github.com/pion/transport/v5/udp"
 )
 
 type NewServerCodec func() (Codec, error)

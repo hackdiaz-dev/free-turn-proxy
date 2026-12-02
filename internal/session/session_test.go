@@ -178,8 +178,11 @@ func TestObserverSeesOnlyChanges(t *testing.T) {
 	s.deps.Observer = obs
 
 	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() { errCh <- s.watch(ctx, cancel) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = s.watch(ctx, cancel)
+	}()
 
 	time.Sleep(60 * time.Millisecond)
 	if got := obs.snapshot(); len(got) != 0 {
@@ -189,7 +192,7 @@ func TestObserverSeesOnlyChanges(t *testing.T) {
 	s.connected.Store(1)
 	time.Sleep(40 * time.Millisecond)
 	cancel()
-	<-errCh
+	<-done
 
 	got := obs.snapshot()
 	if len(got) != 1 || got[0] != PhaseConnected {
