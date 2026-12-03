@@ -8,6 +8,7 @@ require (
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 	github.com/bogdanfinn/fhttp v0.7.3
 	github.com/bogdanfinn/tls-client v1.18.1
+	github.com/bogdanfinn/websocket v1.5.9-barnius
 	github.com/cbeuw/connutil v1.0.1
 	github.com/google/uuid v1.6.0
 	github.com/miekg/dns v1.1.73
@@ -29,7 +30,6 @@ require (
 	github.com/bdandy/go-socks4 v1.2.3 // indirect
 	github.com/bogdanfinn/quic-go-utls v1.0.13-utls // indirect
 	github.com/bogdanfinn/utls v1.8.2-barnius // indirect
-	github.com/bogdanfinn/websocket v1.5.9-barnius // indirect
 	github.com/emmansun/gmsm v0.45.4 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/juju/ratelimit v1.0.2 // indirect

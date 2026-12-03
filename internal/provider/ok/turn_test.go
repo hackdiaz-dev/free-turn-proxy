@@ -3,6 +3,7 @@ package ok
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,11 @@ func TestFetchGuestTurnCredentials(t *testing.T) {
 			if req.URL.Query().Get("st.call.link") != "CODE" || req.URL.Query().Get("st.cmd") != "anonymJoinCall" {
 				t.Fatalf("POST query = %q", req.URL.RawQuery)
 			}
+			body, _ := io.ReadAll(req.Body)
+			form, _ := url.ParseQuery(string(body))
+			if name := form.Get("st.call.anonymName"); name == "" || name == "Guest" {
+				t.Fatalf("guest name = %q, want generated name", name)
+			}
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sampleConversation)), Header: http.Header{}}, nil
 		default:
 			t.Fatalf("unexpected method %s", req.Method)
@@ -93,5 +99,17 @@ func TestFetchGuestTurnCredentials(t *testing.T) {
 	}
 	if creds.Password != "secretpass" || len(creds.ServerAddrs) != 2 {
 		t.Fatalf("creds = %+v", creds)
+	}
+}
+
+func TestParseConversationSignalingEndpoint(t *testing.T) {
+	page := strings.Replace(sampleConversation, `{&quot;conversationId`,
+		`{&quot;endpoint&quot;:&quot;wss://videowebrtc.okcdn.ru/ws2?token=T&amp;userId=1&quot;,&quot;conversationId`, 1)
+	creds, err := parseConversation(page, time.Unix(1_700_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds.SignalingEndpoint != "wss://videowebrtc.okcdn.ru/ws2?token=T&userId=1" {
+		t.Fatalf("endpoint = %q", creds.SignalingEndpoint)
 	}
 }

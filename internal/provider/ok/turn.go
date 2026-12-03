@@ -13,12 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/samosvalishe/free-turn-proxy/internal/namegen"
 )
 
 const (
 	joinPageURL   = "https://ok.ru/joincall/"
 	videoChatCall = "https://ok.ru/dk?cmd=VideoChatCall&st.call.dir=JOINING&st.call.ft=CALL_AUDIO&st.cmd=anonymJoinCall&st.location=landing_anonym&st.call.link="
-	guestName     = "Guest"
 	joinTimeout   = 20 * time.Second
 	maxJoinBody   = 1 << 20
 
@@ -39,9 +40,13 @@ type TurnCredentials struct {
 	Password    string
 	ServerAddrs []string
 	ExpiresAt   time.Time
+	// SignalingEndpoint - сигнальный WebSocket гостевого участника, для [LeaveCall].
+	SignalingEndpoint string
 }
 
 type conversationByLink struct {
+	// Endpoint - сигнальный WebSocket гостя; через него гость выходит из звонка.
+	Endpoint   string `json:"endpoint"`
 	IceServers []struct {
 		URLs       []string `json:"urls"`
 		Username   string   `json:"username"`
@@ -95,7 +100,8 @@ func getJoinPage(ctx context.Context, c *http.Client, code string) error {
 }
 
 func postVideoChatCall(ctx context.Context, c *http.Client, code string) (TurnCredentials, error) {
-	form := url.Values{"st.call.anonymName": {guestName}}
+	// Имя гостя - как у обычного участника, а не одинаковое "Guest" у всех.
+	form := url.Values{"st.call.anonymName": {namegen.Generate()}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, videoChatCall+url.QueryEscape(code), strings.NewReader(form.Encode()))
 	if err != nil {
 		return TurnCredentials{}, fmt.Errorf("OK join: build join request: %w", err)
@@ -153,6 +159,8 @@ func parseConversation(page string, now time.Time) (TurnCredentials, error) {
 			Password:    s.Credential,
 			ServerAddrs: addrs,
 			ExpiresAt:   parseTurnExpiry(s.Username, now),
+
+			SignalingEndpoint: conv.Endpoint,
 		}, nil
 	}
 	return TurnCredentials{}, fmt.Errorf("OK join: no TURN server in response")

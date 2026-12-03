@@ -109,6 +109,11 @@ func (p *Provider) GetCredentials(ctx context.Context, streamID int) (provider.C
 	}
 	c.store(creds)
 	p.log.Debugf("[STREAM %d] [OK] Fetched guest credentials (cache=%d, server=%s)", streamID, cacheID, creds.ServerAddrs[0])
+	// Реквизиты TURN после выхода остаются в силе: гость сразу покидает звонок и не
+	// висит в нём участником - ни после остановки, ни после убитого процесса.
+	if err := LeaveCall(ctx, p.client, creds.SignalingEndpoint); err != nil {
+		p.log.Infof("[STREAM %d] [OK] Leave call: %v", streamID, err)
+	}
 	return provider.Credentials{User: creds.Username, Pass: creds.Password, ServerAddrs: orderAddrs(creds.ServerAddrs, streamID)}, nil
 }
 
