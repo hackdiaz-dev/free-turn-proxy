@@ -31,8 +31,9 @@ const (
 	convByLinkAttr = `data-conversation-by-link="`
 )
 
-// ErrInvalidJoinLink означает, что ссылка на звонок недействительна или звонок недоступен гостю.
-var ErrInvalidJoinLink = errors.New("OK join: invalid join link")
+// ErrInvalidJoinLink означает, что ссылка на звонок недействительна или звонок недоступен
+// гостю: чаще всего звонок завершён (OK открывает вместо него главную страницу).
+var ErrInvalidJoinLink = errors.New("OK join: call link is not active (call ended or link is invalid)")
 
 // TurnCredentials - WebRTC TURN-реквизиты из гостевой медиасессии OK Calls.
 type TurnCredentials struct {

@@ -44,6 +44,16 @@ func (s *Session) link(dialer net.Dialer, peer *net.UDPAddr) (udprelay.AuthHandl
 	if acc != nil {
 		cleanup = acc.Close
 	}
+	// Остановка сессии (явное отключение) закрывает провайдер: гости OK выходят из звонка.
+	if c, ok := prov.(interface{ Close() }); ok {
+		prev := cleanup
+		cleanup = func() {
+			c.Close()
+			if prev != nil {
+				prev()
+			}
+		}
+	}
 	return prov, func(ctx context.Context, streamID int) (*turndial.Stream, error) {
 		if !pacer.Wait(ctx) {
 			return nil, ctx.Err()

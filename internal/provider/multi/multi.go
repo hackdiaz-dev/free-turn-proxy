@@ -64,3 +64,12 @@ func (m *Provider) BackoffUntilUnix() int64 {
 func (m *Provider) Name() string {
 	return fmt.Sprintf("multi(%d)", m.n)
 }
+
+// Close закрывает провайдеры пула, у которых есть Close (например, гости OK выходят из звонка).
+func (m *Provider) Close() {
+	for _, p := range m.providers {
+		if c, ok := p.(interface{ Close() }); ok {
+			c.Close()
+		}
+	}
+}

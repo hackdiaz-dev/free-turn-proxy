@@ -43,6 +43,7 @@ type cache struct {
 	fetchMu sync.Mutex
 
 	mu            sync.Mutex
+	call          *heldCall
 	creds         TurnCredentials
 	errorCount    int
 	lastErrorTime int64
@@ -109,10 +110,13 @@ func (p *Provider) GetCredentials(ctx context.Context, streamID int) (provider.C
 	}
 	c.store(creds)
 	p.log.Debugf("[STREAM %d] [OK] Fetched guest credentials (cache=%d, server=%s)", streamID, cacheID, creds.ServerAddrs[0])
-	// Реквизиты TURN после выхода остаются в силе: гость сразу покидает звонок и не
-	// висит в нём участником - ни после остановки, ни после убитого процесса.
-	if err := LeaveCall(ctx, p.client, creds.SignalingEndpoint); err != nil {
-		p.log.Infof("[STREAM %d] [OK] Leave call: %v", streamID, err)
+	// Гость остаётся в звонке, пока жива сессия: так он похож на обычного участника,
+	// а живой звонок позволяет сразу получить новые учётки. Прежний гость этой
+	// группы потоков выходит - в звонке не копятся участники.
+	if creds.SignalingEndpoint != "" {
+		if old := c.swapCall(holdCall(p.client, creds.SignalingEndpoint, p.log)); old != nil {
+			go p.leave(old)
+		}
 	}
 	return provider.Credentials{User: creds.Username, Pass: creds.Password, ServerAddrs: orderAddrs(creds.ServerAddrs, streamID)}, nil
 }
@@ -158,6 +162,32 @@ func (p *Provider) DropCredentials(streamID int) {
 	p.log.Warnf("[STREAM %d] [OK] Deallocate unconfirmed - credentials dropped (cache=%d)", streamID, cacheID)
 }
 
+// Close выводит из звонка всех гостей провайдера (hangup). Вызывается при
+// остановке сессии - явном отключении; повторный вызов безопасен.
+func (p *Provider) Close() {
+	p.mu.Lock()
+	caches := make([]*cache, 0, len(p.caches))
+	for _, c := range p.caches {
+		caches = append(caches, c)
+	}
+	p.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, c := range caches {
+		if call := c.swapCall(nil); call != nil {
+			wg.Go(func() { p.leave(call) })
+		}
+	}
+	wg.Wait()
+}
+
+func (p *Provider) leave(call *heldCall) {
+	if err := call.Leave(); err != nil {
+		p.log.Infof("[OK] Leave call: %v", err)
+		return
+	}
+	p.log.Debugf("[OK] Left call")
+}
+
 // Гостевой вход OK не держит глобальный backoff: 0 означает «готов».
 func (*Provider) BackoffUntilUnix() int64 { return 0 }
 
@@ -170,6 +200,14 @@ func (c *cache) lookup() (TurnCredentials, bool) {
 		return TurnCredentials{}, false
 	}
 	return c.creds, true
+}
+
+func (c *cache) swapCall(call *heldCall) *heldCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.call
+	c.call = call
+	return old
 }
 
 func (c *cache) store(creds TurnCredentials) {

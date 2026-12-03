@@ -35,7 +35,7 @@ func TestParseConversationErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, page, want string
 	}{
-		{"no attribute", `<div>nothing here</div>`, "invalid join link"},
+		{"no attribute", `<div>nothing here</div>`, "call link is not active"},
 		{"stun only", `<div data-conversation-by-link="{&quot;iceServers&quot;:[{&quot;urls&quot;:[&quot;stun:x:1&quot;]}]}"></div>`, "no TURN server"},
 		{"bad json", `<div data-conversation-by-link="{not json}"></div>`, "decode conversation"},
 	} {
