@@ -1860,7 +1860,12 @@ hy_install() {
 
 hy_show() {
     [ -f "$HY_INFO" ] || fail not_installed "Hysteria2 не установлен"
+    local pass pin json
+    pass=$(tr -d '\n' < "$HY_PASS_FILE")
+    pin=$(openssl x509 -in "$HY_CRT" -outform der | sha256sum | awk '{ print $1 }')
     cat "$HY_INFO"
+    json="{\"v\":1,\"provider\":\"vk\",\"peer\":\"$(join_hostport "$PUBLIC_HOST" "$LISTEN_PORT")\",\"name\":\"hysteria\",\"hy\":{\"password\":\"$pass\",\"pin\":\"$pin\"}}"
+    printf 'vkturn://%s\n' "$(printf '%s' "$json" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
 }
 
 hy_remove() {
