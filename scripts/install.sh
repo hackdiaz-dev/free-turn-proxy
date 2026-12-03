@@ -1882,6 +1882,7 @@ cmd_hysteria_install() {
     stage hysteria
     require_root
     hy_install
+    d_raw client "$(cat "$HY_INFO")"
     d_str link "$(hy_link)"
     ok
 }
