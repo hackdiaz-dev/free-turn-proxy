@@ -28,7 +28,7 @@ func socketPair(t *testing.T) (int, int) {
 }
 
 func TestBackendUpFDForwardsOverKernelDescriptor(t *testing.T) {
-	serverAddr := startServer(t)
+	serverAddr, _ := startServer(t)
 	tcpEcho := echoTCP(t)
 	udpEcho := echoUDP(t)
 

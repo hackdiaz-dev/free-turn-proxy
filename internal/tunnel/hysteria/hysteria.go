@@ -4,12 +4,19 @@
 package hysteria
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/sagernet/gvisor/pkg/tcpip"
@@ -34,7 +41,10 @@ type Config struct {
 	Server     string // host:port сервера
 	Password   string
 	ServerName string // SNI; пусто - берётся хост из Server
-	Insecure   bool   // пропустить проверку сертификата
+	// PinSHA256 - SHA-256 отпечаток DER-сертификата сервера (hex, 64 символа).
+	// Задан - сертификат проверяется только по нему, остальные проверки не нужны.
+	PinSHA256 string
+	Insecure  bool // пропустить проверку сертификата (без отпечатка)
 }
 
 // Deps - зависимости бэкенда.
@@ -53,6 +63,9 @@ type Backend struct {
 	stk    *stack.Stack
 	ep     stack.LinkEndpoint
 	closed chan struct{}
+
+	tx, rx    atomic.Int64
+	connected time.Time
 
 	// rewrite переписывает адрес назначения перед открытием потока; в тестах
 	// подменяет виртуальный адрес на эхо-сервер. В приложении не задаётся.
@@ -89,11 +102,15 @@ func (b *Backend) Up(cfg Config, ep stack.LinkEndpoint) error {
 		return errors.New("hysteria: tunnel is already up")
 	}
 
+	tlsCfg, err := tlsConfig(cfg, serverName)
+	if err != nil {
+		return err
+	}
 	cli, _, err := client.NewClient(&client.Config{
 		ConnFactory: b.deps.Factory,
 		ServerAddr:  serverAddr,
 		Auth:        cfg.Password,
-		TLSConfig:   client.TLSConfig{ServerName: serverName, InsecureSkipVerify: cfg.Insecure},
+		TLSConfig:   tlsCfg,
 	})
 	if err != nil {
 		return fmt.Errorf("hysteria: connect: %w", err)
@@ -109,6 +126,7 @@ func (b *Backend) Up(cfg Config, ep stack.LinkEndpoint) error {
 	b.cli = cli
 	b.stk = stk
 	b.ep = ep
+	b.connected = time.Now()
 	b.closed = make(chan struct{})
 	b.deps.Log.Infof("tunnel: hysteria up, server %s", cfg.Server)
 	return nil
@@ -149,9 +167,57 @@ func (b *Backend) Down() error {
 	return nil
 }
 
-// Stats пока не считает трафик: счётчики появятся вместе с учётом потоков.
+// Stats отдаёт счётчики трафика туннеля. LastHandshake - момент установки QUIC-соединения.
 func (b *Backend) Stats() (tunnel.Stats, error) {
-	return tunnel.Stats{}, nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return tunnel.Stats{
+		RxBytes:       b.rx.Load(),
+		TxBytes:       b.tx.Load(),
+		LastHandshake: b.connected,
+	}, nil
+}
+
+// tlsConfig проверяет сертификат по отпечатку, если он задан, иначе по обычной цепочке
+// (или без проверки при Insecure).
+func tlsConfig(cfg Config, serverName string) (client.TLSConfig, error) {
+	tc := client.TLSConfig{ServerName: serverName, InsecureSkipVerify: cfg.Insecure}
+	if cfg.PinSHA256 == "" {
+		return tc, nil
+	}
+	want, err := hex.DecodeString(strings.ToLower(cfg.PinSHA256))
+	if err != nil || len(want) != sha256.Size {
+		return tc, errors.New("hysteria: pinSHA256 must be 64 hex characters")
+	}
+	tc.InsecureSkipVerify = true
+	tc.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+		if len(raw) == 0 {
+			return errors.New("hysteria: server sent no certificate")
+		}
+		sum := sha256.Sum256(raw[0])
+		if !bytes.Equal(sum[:], want) {
+			return errors.New("hysteria: server certificate does not match pinSHA256")
+		}
+		return nil
+	}
+	return tc, nil
+}
+
+// countCopy переносит поток и добавляет размер в n.
+func countCopy(dst io.Writer, src io.Reader, n *atomic.Int64) {
+	buf := make([]byte, 32*1024)
+	for {
+		m, err := src.Read(buf)
+		if m > 0 {
+			n.Add(int64(m))
+			if _, werr := dst.Write(buf[:m]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func newStack(ep stack.LinkEndpoint) (*stack.Stack, error) {
@@ -202,8 +268,8 @@ func (b *Backend) attach(s *stack.Stack, cli client.Client) {
 			inConn.Close()
 			return
 		}
-		go func() { io.Copy(out, inConn); out.Close() }()
-		go func() { io.Copy(inConn, out); inConn.Close() }()
+		go func() { countCopy(out, inConn, &b.tx); out.Close() }()
+		go func() { countCopy(inConn, out, &b.rx); inConn.Close() }()
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
@@ -232,6 +298,7 @@ func (b *Backend) attach(s *stack.Stack, cli client.Client) {
 				if out.Send(buf[:n], dst) != nil {
 					return
 				}
+				b.tx.Add(int64(n))
 			}
 		}()
 		go func() {
@@ -244,6 +311,7 @@ func (b *Backend) attach(s *stack.Stack, cli client.Client) {
 				if _, err := inConn.Write(data); err != nil {
 					return
 				}
+				b.rx.Add(int64(len(data)))
 			}
 		}()
 		return true

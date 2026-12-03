@@ -143,6 +143,7 @@ type hysteriaSettings struct {
 	Server     string `json:"server"`
 	Password   string `json:"password"`
 	ServerName string `json:"serverName,omitempty"`
+	PinSHA256  string `json:"pinSHA256,omitempty"`
 	Insecure   bool   `json:"insecure,omitempty"`
 }
 
@@ -155,6 +156,7 @@ func parseHysteriaSettings(raw string) (hysteria.Config, error) {
 		Server:     st.Server,
 		Password:   st.Password,
 		ServerName: st.ServerName,
+		PinSHA256:  st.PinSHA256,
 		Insecure:   st.Insecure,
 	}, nil
 }
