@@ -1740,8 +1740,160 @@ JSON RPC (приложение, proto $PROTO_VERSION):
 EOF
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Hysteria2: сервер на loopback, релей пересылает ему UDP как во внешний VPN.
+# Снаружи открыт только порт релея; клиент Hysteria2 проверяет сертификат по
+# SHA-256 отпечатку из client.json.
+
+HY_VERSION="app/v2.14.0"
+HY_LOCAL_PORT="4443"
+HY_DIR="$PREFIX/hysteria"
+HY_BIN="$HY_DIR/hysteria"
+HY_CONF="$HY_DIR/config.yaml"
+HY_CRT="$HY_DIR/server.crt"
+HY_KEY="$HY_DIR/server.key"
+HY_PASS_FILE="$HY_DIR/password"
+HY_INFO="$HY_DIR/client.json"
+HY_UNIT="ft-hysteria.service"
+HY_UNIT_FILE="/etc/systemd/system/$HY_UNIT"
+
+hy_asset() {
+    case "$(uname -m 2>/dev/null || true)" in
+        x86_64|amd64)        echo hysteria-linux-amd64 ;;
+        aarch64|arm64)       echo hysteria-linux-arm64 ;;
+        armv7*|armv6*|arm*)  echo hysteria-linux-arm ;;
+        *)                   return 1 ;;
+    esac
+}
+
+hy_binary_ensure() {
+    [ -x "$HY_BIN" ] && return 0
+    local asset base tmp want got
+    asset=$(hy_asset) || fail unsupported_arch "архитектура $(uname -m) не поддерживается Hysteria2"
+    base="https://github.com/apernet/hysteria/releases/download/$HY_VERSION"
+    tmp=$(mktemp -d)
+    if ! _dl "$base/$asset" "$tmp/hysteria" || ! _dl "$base/hashes.txt" "$tmp/hashes"; then
+        rm -rf "$tmp"
+        fail download_failed "не удалось скачать $base/$asset"
+    fi
+    want=$(awk -v n="build/$asset" '$2 == n { print $1 }' "$tmp/hashes")
+    got=$(sha256sum "$tmp/hysteria" | awk '{ print $1 }')
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
+        rm -rf "$tmp"
+        fail download_failed "sha256 $asset не совпал с hashes.txt"
+    fi
+    install -m 0755 "$tmp/hysteria" "$HY_BIN"
+    rm -rf "$tmp"
+}
+
+# Ключ, сертификат и пароль создаются один раз: переустановка не ломает клиентов.
+hy_prepare_files() {
+    mkdir -p "$HY_DIR"
+    chmod 0700 "$HY_DIR"
+    hy_binary_ensure
+    if [ ! -f "$HY_KEY" ] || [ ! -f "$HY_CRT" ]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+            -keyout "$HY_KEY" -out "$HY_CRT" -days 3650 -subj "/CN=freeturn-hysteria" >/dev/null 2>&1 \
+            || fail internal "не удалось создать сертификат Hysteria2"
+        chmod 0600 "$HY_KEY"
+    fi
+    if [ ! -s "$HY_PASS_FILE" ]; then
+        openssl rand -hex 16 > "$HY_PASS_FILE"
+        chmod 0600 "$HY_PASS_FILE"
+    fi
+    local pass pin
+    pass=$(tr -d '\n' < "$HY_PASS_FILE")
+    pin=$(openssl x509 -in "$HY_CRT" -outform der | sha256sum | awk '{ print $1 }')
+    cat > "$HY_CONF" <<EOF
+listen: 127.0.0.1:$HY_LOCAL_PORT
+tls:
+  cert: $HY_CRT
+  key: $HY_KEY
+auth:
+  type: password
+  password: $pass
+EOF
+    chmod 0600 "$HY_CONF"
+    printf '{"server":"%s","password":"%s","pinSHA256":"%s"}\n' \
+        "$(join_hostport "$PUBLIC_HOST" "$LISTEN_PORT")" "$pass" "$pin" > "$HY_INFO"
+    chmod 0600 "$HY_INFO"
+}
+
+hy_unit_write() {
+    cat > "$HY_UNIT_FILE" <<EOF
+[Unit]
+Description=Hysteria2 server for Free Turn Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$HY_BIN server -c $HY_CONF
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 0644 "$HY_UNIT_FILE"
+    systemctl daemon-reload
+}
+
+hy_install() {
+    [ -f "$CONF_FILE" ] || fail not_installed "сначала установите FreeTurn"
+    [ "$BACKEND" = external ] || fail backend_locked "Hysteria2 работает во внешнем бэкенде: свой WireGuard сначала удалите (uninstall --target=wg)"
+    has_systemd || fail no_systemd "Hysteria2 ставится через systemd"
+    [ -n "$PUBLIC_HOST" ] || fail bad_arg "нужен адрес сервера (--host)"
+    with_lock
+    hy_prepare_files
+    hy_unit_write
+    systemctl enable "$HY_UNIT" >/dev/null 2>&1 || true
+    systemctl restart "$HY_UNIT" || fail start_failed "systemctl restart $HY_UNIT"
+    CONNECT="127.0.0.1:$HY_LOCAL_PORT"
+    PROXY_MODE=udp
+    validate_config
+    save_config
+    ft_apply
+    log_success "Hysteria2 установлен. Параметры клиента: $HY_INFO"
+}
+
+hy_show() {
+    [ -f "$HY_INFO" ] || fail not_installed "Hysteria2 не установлен"
+    cat "$HY_INFO"
+}
+
+hy_remove() {
+    with_lock
+    if has_systemd; then
+        systemctl disable --now "$HY_UNIT" >/dev/null 2>&1 || true
+        rm -f "$HY_UNIT_FILE"
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    rm -rf "$HY_DIR"
+    log_success "Hysteria2 удалён"
+}
+
+hy_cmd() {
+    case "${1:-}" in
+        install) shift; parse_opts "$@"; hy_install ;;
+        show)    hy_show ;;
+        remove)  hy_remove ;;
+        *)       fail bad_arg "hysteria: install | show | remove" ;;
+    esac
+}
+
 main() {
     case "${1:-}" in -h|--help) usage; return 0 ;; esac
+
+    if [ "${1:-}" = hysteria ]; then
+        require_root
+        ensure_base_deps
+        load_config
+        shift
+        hy_cmd "$@"
+        return 0
+    fi
 
     if is_rpc_command "${1:-}"; then
         _IS_RPC=1
