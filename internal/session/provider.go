@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 
 	"github.com/samosvalishe/free-turn-proxy/internal/config"
 	"github.com/samosvalishe/free-turn-proxy/internal/logx"
 	"github.com/samosvalishe/free-turn-proxy/internal/provider"
 	"github.com/samosvalishe/free-turn-proxy/internal/provider/multi"
+	"github.com/samosvalishe/free-turn-proxy/internal/provider/ok"
 	"github.com/samosvalishe/free-turn-proxy/internal/provider/vk"
 	"github.com/samosvalishe/free-turn-proxy/internal/proxy/allocpace"
 	"github.com/samosvalishe/free-turn-proxy/internal/proxy/udprelay"
@@ -38,12 +40,16 @@ func (s *Session) link(dialer net.Dialer, peer *net.UDPAddr) (udprelay.AuthHandl
 	}
 	pacer := allocpace.New(allocpace.DefaultInterval)
 	turn := s.cfg.TURN
+	var cleanup func()
+	if acc != nil {
+		cleanup = acc.Close
+	}
 	return prov, func(ctx context.Context, streamID int) (*turndial.Stream, error) {
 		if !pacer.Wait(ctx) {
 			return nil, ctx.Err()
 		}
 		return udprelay.DialTURN(ctx, turn.Host, turn.Port, turn.TransportUDP, peer, streamID, getCreds, log)
-	}, acc.Close, nil
+	}, cleanup, nil
 }
 
 // buildProvider создаёт provider.Provider с единым vk.Account на все ссылки сессии.
@@ -93,6 +99,34 @@ func buildProvider(
 		}
 		logger.Infof("multi-provider: %d VK links, %d total streams", len(providers), total)
 		return multi.New(providers), account, nil
+	case config.ProviderOK:
+		if len(cfg.VK.Links) == 0 {
+			return nil, nil, fmt.Errorf("ok: no links configured")
+		}
+		// Гостевой вход OK без аккаунта: нужен лишь HTTP-клиент с клиентским dialer.
+		client := &http.Client{Transport: &http.Transport{DialContext: dialer.DialContext}}
+		newOK := func(link string) (provider.Provider, error) {
+			return ok.New(ok.Config{
+				Link:            link,
+				StreamsPerCache: cfg.VK.StreamsPerCred,
+				Client:          client,
+				Log:             logger,
+			})
+		}
+		if len(cfg.VK.Links) == 1 {
+			p, err := newOK(cfg.VK.Links[0])
+			return p, nil, err
+		}
+		providers := make([]provider.Provider, 0, len(cfg.VK.Links))
+		for i, link := range cfg.VK.Links {
+			p, err := newOK(link)
+			if err != nil {
+				return nil, nil, fmt.Errorf("ok provider [%d]: %w", i, err)
+			}
+			providers = append(providers, p)
+		}
+		logger.Infof("multi-provider: %d OK links, %d total streams", len(providers), total)
+		return multi.New(providers), nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unknown provider %q", cfg.Provider.Name)
 	}

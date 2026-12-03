@@ -22,7 +22,7 @@ Payload - JSON-объект, закодированный `base64url` (без pa
 | Ключ | Флаг | Описание |
 |------|------|----------|
 | `v` | - | версия формата (сейчас `1`). |
-| `provider` | `-provider` | источник потоков: `vk` \| `direct`. |
+| `provider` | `-provider` | источник потоков: `vk` \| `ok` \| `direct`. |
 | `peer` | `-peer` | адрес сервера на VPS (`ip:port`). |
 | `transport` | `-transport` | транспорт до TURN-реле: `tcp` \| `udp`. |
 | `mode` | `-mode` | режим туннеля: `udp` \| `tcp`; отсутствует - `udp`. |

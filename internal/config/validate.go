@@ -50,7 +50,7 @@ func validateBond(c *Client) error {
 		return nil
 	}
 	groups := 1
-	if c.Provider.Name == ProviderVK {
+	if c.Provider.relayProvider() {
 		groups = max(len(c.VK.Links), 1)
 	}
 	if c.Proxy.Mode != ProxyModeTCP || c.TURN.N > bond.MaxLanes/groups {
@@ -63,15 +63,20 @@ func validateProvider(c *Client) error {
 	switch c.Provider.Name {
 	case ProviderDirect:
 		return nil
-	case ProviderVK:
+	case ProviderVK, ProviderOK:
 	default:
-		return fmt.Errorf("invalid -provider value %q: must be %s | %s", c.Provider.Name, ProviderVK, ProviderDirect)
+		return fmt.Errorf("invalid -provider value %q: must be %s | %s | %s", c.Provider.Name, ProviderVK, ProviderOK, ProviderDirect)
 	}
+	// vk/ok - реле: нужна хотя бы одна ссылка на звонок и положительный размер кеша.
 	if len(c.VK.Links) == 0 {
-		return errors.New("vk: need at least one link (-links / -link)")
+		return errors.New("relay provider: need at least one call link (-links / -link)")
 	}
 	if c.VK.StreamsPerCred <= 0 {
 		return errors.New("-streams-per-cred must be positive")
+	}
+	// Гостевой вход OK не авторизуется под аккаунтом: -platform/-vk-cookies-file не применяются.
+	if c.Provider.Name == ProviderOK {
+		return nil
 	}
 	switch c.VK.Platform {
 	case PlatformDesktop, PlatformMobile:

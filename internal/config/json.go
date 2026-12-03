@@ -16,7 +16,9 @@ type ClientJSON struct {
 	ClientID string `json:"clientId"`
 	SubURL   string `json:"subUrl"`
 	Provider string `json:"provider"`
-	Routes   bool   `json:"routes"`
+	// ProviderOrigin - сервис звонков реле (vk.ru | ok.ru); пусто - по provider.
+	ProviderOrigin string `json:"providerOrigin,omitempty"`
+	Routes         bool   `json:"routes"`
 
 	TURN   turnJSON   `json:"turn"`
 	Proxy  proxyJSON  `json:"proxy"`
@@ -159,8 +161,9 @@ func (j ClientJSON) toRaw() raw {
 		Listen: j.Proxy.Listen,
 		Peer:   j.Peer,
 
-		Provider: j.Provider,
-		Links:    strings.Join(j.VK.Links, ","),
+		Provider:       j.Provider,
+		ProviderOrigin: j.ProviderOrigin,
+		Links:          strings.Join(j.VK.Links, ","),
 
 		N:              j.TURN.N,
 		StreamsPerCred: j.VK.StreamsPerCred,

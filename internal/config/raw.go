@@ -18,9 +18,10 @@ type raw struct {
 	Listen string
 	Peer   string
 
-	Provider string
-	Link     string
-	Links    string
+	Provider       string
+	ProviderOrigin string
+	Link           string
+	Links          string
 
 	N              int
 	StreamsPerCred int
@@ -114,6 +115,11 @@ func assemble(r raw) (*Client, error) {
 	default:
 		return nil, fmt.Errorf("invalid -mode value %q: must be %s | %s", r.Mode, ModeUDP, ModeTCP)
 	}
+	provider, err := resolveProviderOrigin(r.Provider, r.ProviderOrigin)
+	if err != nil {
+		return nil, err
+	}
+	r.Provider = provider
 	n := r.N
 	if n <= 0 {
 		n = DefaultStreams
@@ -150,7 +156,7 @@ func assemble(r raw) (*Client, error) {
 		},
 		Provider: ProviderOpts{Name: r.Provider},
 		VK: VKOpts{
-			Links:          normalizeVKLinks(r.Links, r.Link),
+			Links:          normalizeCallLinks(r.Provider, r.Links, r.Link),
 			StreamsPerCred: r.StreamsPerCred,
 			CookiesFile:    strings.TrimSpace(r.VKCookiesFile),
 			Platform:       platform,
@@ -187,8 +193,44 @@ func assemble(r raw) (*Client, error) {
 	return c, nil
 }
 
-// normalizeVKLinks извлекает join-код звонка из URL или строки кода.
+// resolveProviderOrigin выбирает реле-провайдер по сервису звонков (-provider-origin vk.ru | ok.ru).
+// Origin относится только к режиму реле: вместе с -provider direct это ошибка.
+func resolveProviderOrigin(provider, origin string) (string, error) {
+	origin = strings.ToLower(strings.TrimSpace(origin))
+	if origin == "" {
+		return provider, nil
+	}
+	var p string
+	switch origin {
+	case OriginVK:
+		p = ProviderVK
+	case OriginOK:
+		p = ProviderOK
+	default:
+		return "", fmt.Errorf("invalid -provider-origin value %q: must be %s | %s", origin, OriginVK, OriginOK)
+	}
+	if provider == ProviderDirect {
+		return "", fmt.Errorf("-provider-origin %s requires relay mode, not -provider %s", origin, ProviderDirect)
+	}
+	return p, nil
+}
+
+// normalizeCallLinks извлекает код звонка из ссылок в зависимости от провайдера:
+// VK - .../call/join/<code>, OK - .../joincall/<code>.
+func normalizeCallLinks(provider, links, link string) []string {
+	sep := "join/"
+	if provider == ProviderOK {
+		sep = "joincall/"
+	}
+	return splitCallLinks(links, link, sep)
+}
+
+// normalizeVKLinks извлекает join-код звонка VK из URL или строки кода.
 func normalizeVKLinks(links, link string) []string {
+	return splitCallLinks(links, link, "join/")
+}
+
+func splitCallLinks(links, link, sep string) []string {
 	items := strings.Split(links, ",")
 	if len(items) == 1 && items[0] == "" {
 		items = []string{link}
@@ -199,7 +241,7 @@ func normalizeVKLinks(links, link string) []string {
 		if item == "" {
 			continue
 		}
-		parts := strings.Split(item, "join/")
+		parts := strings.Split(item, sep)
 		code := parts[len(parts)-1]
 		if idx := strings.IndexAny(code, "/?#"); idx != -1 {
 			code = code[:idx]
