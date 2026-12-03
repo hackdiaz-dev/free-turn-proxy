@@ -1153,7 +1153,7 @@ do_uninstall() {
 # ─────────────────────────────────────────────────────────────────────────────
 # RPC-команды
 
-RPC_COMMANDS="probe apply stop restart logs client-list client-add client-conf client-remove uninstall"
+RPC_COMMANDS="probe apply stop restart logs client-list client-add client-conf client-remove uninstall hysteria-install hysteria-show hysteria-remove"
 
 is_rpc_command() {
     local c
@@ -1691,6 +1691,7 @@ menu_existing() {
     while :; do
         ui_menu choice "Сервер настроен. Действие:" clients \
             clients     "Клиенты" \
+            hysteria    "Hysteria2" \
             reconfigure "Изменить настройки" \
             update      "Обновить FreeTurn" \
             restart     "Перезапустить FreeTurn" \
@@ -1699,6 +1700,7 @@ menu_existing() {
             exit        "Выход"
         case "$choice" in
             clients)     menu_clients ;;
+            hysteria)    menu_hysteria ;;
             reconfigure) flow_install; return 0 ;;
             update)      FORCE_UPDATE=1; run_apply; return 0 ;;
             restart)     ft_restart; log_success "FreeTurn перезапущен." ;;
@@ -1842,7 +1844,10 @@ EOF
 
 hy_install() {
     [ -f "$CONF_FILE" ] || fail not_installed "сначала установите FreeTurn"
-    [ "$BACKEND" = external ] || fail backend_locked "Hysteria2 работает во внешнем бэкенде: свой WireGuard сначала удалите (uninstall --target=wg)"
+    if [ "$BACKEND" != external ]; then
+        wg_ours && fail backend_locked "свой WireGuard ещё стоит - сначала uninstall --target=wg"
+        BACKEND=external
+    fi
     has_systemd || fail no_systemd "Hysteria2 ставится через systemd"
     [ -n "$PUBLIC_HOST" ] || fail bad_arg "нужен адрес сервера (--host)"
     with_lock
@@ -1858,18 +1863,64 @@ hy_install() {
     log_success "Hysteria2 установлен. Параметры клиента: $HY_INFO"
 }
 
-hy_show() {
-    [ -f "$HY_INFO" ] || fail not_installed "Hysteria2 не установлен"
+# Ссылка для импорта в приложение: peer - адрес релея, hy - настройки Hysteria2.
+hy_link() {
     local pass pin json
     pass=$(tr -d '\n' < "$HY_PASS_FILE")
     pin=$(openssl x509 -in "$HY_CRT" -outform der | sha256sum | awk '{ print $1 }')
-    cat "$HY_INFO"
     json="{\"v\":1,\"provider\":\"vk\",\"peer\":\"$(join_hostport "$PUBLIC_HOST" "$LISTEN_PORT")\",\"name\":\"hysteria\",\"hy\":{\"password\":\"$pass\",\"pin\":\"$pin\"}}"
-    printf 'vkturn://%s\n' "$(printf '%s' "$json" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+    printf 'vkturn://%s' "$(printf '%s' "$json" | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
+}
+
+hy_show() {
+    [ -f "$HY_INFO" ] || fail not_installed "Hysteria2 не установлен"
+    cat "$HY_INFO"
+    echo "$(hy_link)"
+}
+
+cmd_hysteria_install() {
+    stage hysteria
+    require_root
+    hy_install
+    d_str link "$(hy_link)"
+    ok
+}
+
+cmd_hysteria_show() {
+    stage hysteria
+    [ -f "$HY_INFO" ] || fail not_installed "Hysteria2 не установлен"
+    d_raw client "$(cat "$HY_INFO")"
+    d_str link "$(hy_link)"
+    ok
+}
+
+cmd_hysteria_remove() {
+    stage hysteria
+    require_root
+    hy_remove
+    ok
+}
+
+menu_hysteria() {
+    local choice
+    ui_menu choice "Hysteria2:" show \
+        install "Установить / обновить" \
+        show    "Параметры клиента" \
+        remove  "Удалить" \
+        back    "Назад"
+    case "$choice" in
+        install) hy_install ;;
+        show)    hy_show ;;
+        remove)  hy_remove ;;
+        back)    return 0 ;;
+    esac
 }
 
 hy_remove() {
     with_lock
+    if [ "$BACKEND" = external ] && [ "$CONNECT" = "127.0.0.1:$HY_LOCAL_PORT" ]; then
+        fail backend_locked "релей направлен на Hysteria2 - сначала укажите другой бэкенд (apply --connect=...)"
+    fi
     if has_systemd; then
         systemctl disable --now "$HY_UNIT" >/dev/null 2>&1 || true
         rm -f "$HY_UNIT_FILE"
