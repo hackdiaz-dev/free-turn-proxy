@@ -6,9 +6,12 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 
+	"github.com/samosvalishe/free-turn-proxy/internal/captcha/manual"
+	"github.com/samosvalishe/free-turn-proxy/internal/captchasolver"
 	"github.com/samosvalishe/free-turn-proxy/internal/clientid"
 	"github.com/samosvalishe/free-turn-proxy/internal/config"
 	"github.com/samosvalishe/free-turn-proxy/internal/logx"
@@ -80,6 +83,11 @@ func main() {
 	sess, err := session.New(cfg, session.Deps{
 		Logger:    logger,
 		VKAccount: vkAccount,
+		// Капча WorkSpace: локальная страница PoW открывается системным браузером. Хост, который
+		// запускает CLI отдельным процессом, может открыть её сам по строке "browser PoW page" (-debug).
+		WorkspaceCaptcha: func(dialer net.Dialer) captchasolver.Solver {
+			return captchasolver.New(dialer, string(cfg.VK.Platform), cfg.ClientID, logger, manual.OpenBrowser, nil)
+		},
 	})
 	if err != nil {
 		logger.Errorf("%v", err)
