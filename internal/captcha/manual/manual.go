@@ -848,6 +848,9 @@ func captchaResultHandler(expectedPath string, keyCh chan<- string) http.Handler
 	}
 }
 
+// OpenBrowser открывает url системным браузером, если он есть; без браузера ничего не делает.
+func OpenBrowser(url string) { openBrowser(url) }
+
 func openBrowser(url string) {
 	for _, cmd := range browserOpenCommands(runtime.GOOS, url) {
 		// cmd.name/args приходят из жёстко закодированного browserOpenCommands;
