@@ -265,4 +265,4 @@ func TestTCPModeConfig(t *testing.T) {
 	}
 }
 
-func (r *recorder) OnCaptcha(string, bool) {}
+func (*recorder) OnCaptcha(string, bool) {}

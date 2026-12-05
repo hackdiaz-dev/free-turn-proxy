@@ -61,7 +61,12 @@ func InviteCode(link string) (string, error) {
 	}
 	code, ok := strings.CutPrefix(u.Path, "/join/")
 	if !ok || code == "" || strings.ContainsFunc(code, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return false
+		default:
+			return true
+		}
 	}) {
 		return "", errors.New("VK WorkSpace: invalid guest invite code")
 	}

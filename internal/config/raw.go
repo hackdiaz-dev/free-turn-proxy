@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -133,13 +134,8 @@ func assemble(r raw) (*Client, error) {
 
 	links := normalizeVKLinks(r.Links, r.Link)
 	providerName := r.Provider
-	if providerName == ProviderVK {
-		for _, link := range links {
-			if workspace.IsInvite(link) {
-				providerName = ProviderWorkspace
-				break
-			}
-		}
+	if providerName == ProviderVK && slices.ContainsFunc(links, workspace.IsInvite) {
+		providerName = ProviderWorkspace
 	}
 
 	c := &Client{
