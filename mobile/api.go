@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/samosvalishe/free-turn-proxy/internal/captchasolver"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -470,6 +472,11 @@ func startLocked(configJSON string, tunFD int, withTunnel bool) error {
 		Logger:    logger,
 		Observer:  observer{},
 		VKAccount: vkAccount,
+		WorkspaceCaptcha: func(dialer net.Dialer) captchasolver.Solver {
+			return captchasolver.New(dialer, string(cfg.VK.Platform), cfg.ClientID, logger,
+				func(url string) { emitCaptcha(url, false) },
+				func() { emitCaptcha("", false) })
+		},
 		Options: session.Options{
 			// Сеть и квота TURN восстанавливаются дольше 15 с; остановку решает пользователь.
 			Traffic: true,
