@@ -264,3 +264,5 @@ func TestTCPModeConfig(t *testing.T) {
 		t.Error("ValidateConfig(tcp+wg) = \"\", want error")
 	}
 }
+
+func (r *recorder) OnCaptcha(string, bool) {}
