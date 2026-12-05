@@ -44,20 +44,19 @@ type callsReply struct {
 	} `json:"turn_server"`
 }
 
-func (p *Provider) join(ctx context.Context) (provider.Credentials, error) {
+func (p *Provider) startGuestSession(ctx context.Context, device string) (string, error) {
 	var guest guestReply
 	if err := p.postJSON(ctx, "guest invitation", "rapi/auth/guest", map[string]any{
 		"reqId": uuid.NewString(), "params": map[string]any{
 			"name": p.guestName, "scopes": []string{"calls/" + p.code},
 		},
 	}, &guest); err != nil {
-		return provider.Credentials{}, err
+		return "", err
 	}
 	if guest.Status.Code != 20000 || guest.Results.Token == "" || guest.Results.SN == "" || guest.Results.TS <= 0 {
-		return provider.Credentials{}, fmt.Errorf("guest invitation rejected, status %d", guest.Status.Code)
+		return "", fmt.Errorf("guest invitation rejected, status %d", guest.Status.Code)
 	}
 
-	device := strings.ReplaceAll(uuid.NewString(), "-", "")
 	fields := workspaceClientFields()
 	fields.Set("a", guest.Results.Token)
 	fields.Set("ts", strconv.FormatInt(guest.Results.TS, 10))
@@ -65,17 +64,26 @@ func (p *Provider) join(ctx context.Context) (provider.Credentials, error) {
 	fields.Set("deviceId", device)
 	var session sessionReply
 	if err := p.post(ctx, "guest session", workspaceAPI+"wim/aim/startSession", "application/x-www-form-urlencoded", fields.Encode(), &session); err != nil {
-		return provider.Credentials{}, err
+		return "", err
 	}
 	if session.Response.StatusCode != 200 || session.Response.Data.AimSID == "" {
-		return provider.Credentials{}, fmt.Errorf("guest session rejected, status %d", session.Response.StatusCode)
+		return "", fmt.Errorf("guest session rejected, status %d", session.Response.StatusCode)
+	}
+	return session.Response.Data.AimSID, nil
+}
+
+func (p *Provider) join(ctx context.Context) (provider.Credentials, error) {
+	device := strings.ReplaceAll(uuid.NewString(), "-", "")
+	aimSID, err := p.startGuestSession(ctx, device)
+	if err != nil {
+		return provider.Credentials{}, err
 	}
 
 	var grant guestReply
-	if err := p.postJSON(ctx, "call grant", "rapi/okcalls/getAuthToken", map[string]any{
-		"reqId": uuid.NewString(), "aimsid": session.Response.Data.AimSID,
-	}, &grant); err != nil {
-		return provider.Credentials{}, err
+	if grantErr := p.postJSON(ctx, "call grant", "rapi/okcalls/getAuthToken", map[string]any{
+		"reqId": uuid.NewString(), "aimsid": aimSID,
+	}, &grant); grantErr != nil {
+		return provider.Credentials{}, grantErr
 	}
 	if grant.Status.Code != 20000 || grant.Results.Token == "" {
 		return provider.Credentials{}, fmt.Errorf("call grant rejected, status %d", grant.Status.Code)
@@ -253,7 +261,7 @@ func (p *Provider) exchange(ctx context.Context, label, endpoint, contentType, b
 		}
 		return nil, fmt.Errorf("%s: network request failed: %w", label, errTemporaryRequest)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
 		if res.StatusCode == http.StatusRequestTimeout ||
 			(res.StatusCode >= 500 && res.StatusCode <= 599) {

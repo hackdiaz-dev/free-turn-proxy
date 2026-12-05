@@ -69,6 +69,10 @@ linters:
       - builtin$
       - examples$
     rules:
+      # Preserve the imported CAPTCHA implementation during the provider migration.
+      - linters: [cyclop]
+        path: '^internal/captcha/(captcha|manual/manual|pow|slider)\.go$'
+        text: 'function (solveOnce|solveViaProxy|validateBrowserPow|rankSliderGuesses) is '
       - linters:
           - errcheck
         source: "packetPool\\.Get"

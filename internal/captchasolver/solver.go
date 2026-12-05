@@ -23,6 +23,7 @@ var pageQueue = make(chan struct{}, 1)
 var configure sync.Once
 
 func New(dialer net.Dialer, platform, seed string, logger logx.Logger, show func(string), hide func()) Solver {
+	logger = logx.OrNop(logger)
 	profile := browserprofile.For(browserprofile.PlatformFromString(platform), browserprofile.Identity{Seed: seed})
 	return func(ctx context.Context, fields map[string]any) (string, error) {
 		challenge := captcha.ParseError(fields)
@@ -40,8 +41,8 @@ func New(dialer net.Dialer, platform, seed string, logger logx.Logger, show func
 		}
 		defer func() { <-pageQueue }()
 		configure.Do(func() {
-			captcha.SetLogger(logx.OrNop(logger))
-			manual.SetLogger(logx.OrNop(logger))
+			captcha.SetLogger(logger)
+			manual.SetLogger(logger)
 		})
 		client, err := personanet.NewClient(profile, dialer, personanet.NewCookieJar())
 		if err != nil {
@@ -54,7 +55,6 @@ func New(dialer net.Dialer, platform, seed string, logger logx.Logger, show func
 		if hide != nil {
 			defer hide()
 		}
-		logger := logx.OrNop(logger)
 		logger.Infof("[Captcha] automatic WebView handler started")
 		captureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		pow, err := manual.CapturePowViaProxyWithPresenter(captureCtx, challenge.RedirectURI, dialer, profile, show)

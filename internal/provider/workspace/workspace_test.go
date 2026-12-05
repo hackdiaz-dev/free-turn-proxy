@@ -47,8 +47,8 @@ func TestCredentialsRecoverAfterTemporaryFailure(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "getAuthToken"):
 					body = `{"status":{"code":20000},"results":{"token":"call-token","apiServer":"https://calls.okcdn.ru"}}`
 				default:
-					if err := r.ParseForm(); err != nil {
-						t.Fatal(err)
+					if parseErr := r.ParseForm(); parseErr != nil {
+						t.Fatal(parseErr)
 					}
 					switch r.Form.Get("method") {
 					case "auth.anonymLogin":
@@ -62,9 +62,9 @@ func TestCredentialsRecoverAfterTemporaryFailure(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
 			for stream := range 2 {
-				_, err := p.GetCredentials(ctx, stream)
-				if !errors.Is(err, errTemporaryRequest) || errors.Is(err, provider.ErrFatalNoStreams) {
-					t.Fatalf("stream %d: expected a retryable error, got %v", stream, err)
+				_, retryErr := p.GetCredentials(ctx, stream)
+				if !errors.Is(retryErr, errTemporaryRequest) || errors.Is(retryErr, provider.ErrFatalNoStreams) {
+					t.Fatalf("stream %d: expected a retryable error, got %v", stream, retryErr)
 				}
 			}
 			if requests != 1 {

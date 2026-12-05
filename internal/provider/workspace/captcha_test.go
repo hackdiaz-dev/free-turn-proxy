@@ -23,7 +23,7 @@ func TestGuestCaptchaResumesSameOperation(t *testing.T) {
 	calls := map[string]int{}
 	solves := 0
 	var guestName string
-	var requestID any
+	var requestID string
 	p.SetCaptchaSolver(func(ctx context.Context, fields map[string]any) (string, error) {
 		solves++
 		if fields["error_code"] != float64(14) || fields["captcha_sid"] != "fixture-sid" {
@@ -37,43 +37,52 @@ func TestGuestCaptchaResumesSameOperation(t *testing.T) {
 	p.client.Transport = challengeTransport(func(r *http.Request) (*http.Response, error) {
 		body, _ := io.ReadAll(r.Body)
 		var response string
-		if strings.HasSuffix(r.URL.Path, "auth/guest") {
-			var v map[string]any
-			if err := json.Unmarshal(body, &v); err != nil {
-				t.Fatal(err)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "auth/guest"):
+			var v struct {
+				ReqID          string
+				SuccessToken   string `json:"success_token"`
+				CaptchaSID     string `json:"captcha_sid"`
+				CaptchaAttempt string `json:"captcha_attempt"`
+				Params         struct {
+					Name   string
+					Scopes []string
+				}
+			}
+			if decodeErr := json.Unmarshal(body, &v); decodeErr != nil {
+				t.Fatal(decodeErr)
 			}
 			calls["guest"]++
-			params := v["params"].(map[string]any)
-			name := params["name"].(string)
+			name := v.Params.Name
 			if guestName == "" {
 				guestName = name
-				requestID = v["reqId"]
+				requestID = v.ReqID
 			}
 			if name != guestName || strings.TrimSpace(name) == "" || name == "FreeTurn" {
 				t.Fatal("guest identity changed or is not generated")
 			}
-			if params["scopes"].([]any)[0] != "calls/Fixture_Code-1" {
+			if len(v.Params.Scopes) != 1 || v.Params.Scopes[0] != "calls/Fixture_Code-1" {
 				t.Fatal("invite scope changed")
 			}
 			if calls["guest"] == 1 {
 				response = `{"error":{"error_code":14,"error_msg":"Captcha needed","redirect_uri":"https://id.vk.ru/captcha?session_token=fixture","captcha_sid":"fixture-sid","captcha_ts":"123","captcha_attempt":"0"}}`
 			} else {
-				if solves != 1 || v["success_token"] != "service-confirmation" || v["captcha_sid"] != "fixture-sid" || v["captcha_attempt"] != "1" || v["reqId"] == nil || v["reqId"] != requestID {
+				if solves != 1 || v.SuccessToken != "service-confirmation" || v.CaptchaSID != "fixture-sid" || v.CaptchaAttempt != "1" || v.ReqID == "" || v.ReqID != requestID {
 					t.Fatal("verification result missing from resumed guest request")
 				}
 				response = `{"status":{"code":20000},"results":{"token":"guest-token","sn":"guest-id","ts":123}}`
 			}
-		} else if strings.HasSuffix(r.URL.Path, "startSession") {
+		case strings.HasSuffix(r.URL.Path, "startSession"):
 			calls["session"]++
 			f, _ := url.ParseQuery(string(body))
 			if f.Get("a") != "guest-token" {
 				t.Fatal("guest grant was not preserved")
 			}
 			response = `{"response":{"statusCode":200,"data":{"aimsid":"guest-session"}}}`
-		} else if strings.HasSuffix(r.URL.Path, "getAuthToken") {
+		case strings.HasSuffix(r.URL.Path, "getAuthToken"):
 			calls["grant"]++
 			response = `{"status":{"code":20000},"results":{"token":"call-token","apiServer":"https://calls.okcdn.ru"}}`
-		} else {
+		default:
 			f, _ := url.ParseQuery(string(body))
 			switch f.Get("method") {
 			case "auth.anonymLogin":
