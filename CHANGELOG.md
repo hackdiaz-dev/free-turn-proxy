@@ -5,7 +5,7 @@
 
 ### Features
 
-* добавить гостевое подключение через VK WorkSpace ([fa3edc4](https://github.com/hackdiaz-dev/free-turn-proxy/commit/fa3edc460c7cb1d50609ae94547f784652e23b30))
+* добавить гостевое подключение через VK WorkSpace ([fa3edc4](https://github.com/hackdiaz-dev/free-turn-proxy/commit/fa3edc460c7cb1d50609ae94547f784652e23b30)) — вклад [@1984Enjoyer](https://github.com/1984Enjoyer) ([PR #39](https://github.com/hackdiaz-dev/free-turn-proxy/pull/39)).
 
 ## [5.0.0](https://github.com/hackdiaz-dev/free-turn-proxy/compare/v4.2.1...v5.0.0) (2026-12-02)
 
